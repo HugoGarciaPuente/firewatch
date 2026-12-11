@@ -10,7 +10,9 @@ NASA FIRMS -> ingesta -> Kafka -> procesador (+ Open-Meteo) -> PostgreSQL/PostGI
 
 1. El servicio de ingesta pide a FIRMS los focos de las últimas fechas y los publica en un topic de Kafka.
 2. El procesador los consume, consulta temperatura, humedad y viento para la fecha y hora del sobrevuelo, calcula el riesgo y guarda el resultado en PostGIS.
-3. La API expone los datos y sirve un dashboard con Leaflet (mapa de puntos, mapa de calor, clústeres y un calendario para elegir el día).
+3. La API expone los datos y sirve un dashboard con Leaflet: un mapa de focos agrupados por cercanía, un calendario para elegir el día (también con las flechas ← y →), la ficha de cada foco y una descarga en CSV.
+
+La ficha de un foco reúne lo que publica FIRMS (hora del paso del satélite, potencia radiativa en MW, confianza, día o noche, satélite) y la meteorología con la que se puntuó. La URL guarda el día, el filtro y el foco seleccionado (`/dashboard?date=2026-12-10&focus=42.32871,0.59337`), así que un enlace copiado abre la misma vista. No hay mapa de calor: sobre puntos aislados sugería áreas afectadas que nadie ha medido.
 
 El consumidor confirma el offset de Kafka solo después del `commit` en PostgreSQL. Si PostgreSQL se reinicia, reintenta con una conexión nueva el mismo mensaje; si no puede recuperarse, termina con error para que Docker lo reinicie. La ingesta manual ya no está en el dashboard: `POST /api/v1/fire/ingest` queda para automatización.
 
@@ -18,7 +20,7 @@ Desde el dashboard se accede a `/stats`, una sección de estadísticas agregadas
 
 También se accede a `/forecast`, una sección independiente con su propio mapa Leaflet: cada provincia se colorea según la probabilidad calibrada de incendio confirmado ≥10 ha para el día objetivo, y la barra lateral ordena las 52 provincias por score crudo.
 
-La última sección, `/sources`, es informativa: enumera las APIs y datos externos (NASA FIRMS, EFFIS, Open-Meteo, Nominatim/OpenStreetMap, INE y la cartografía base), explica en dos fichas el cálculo heurístico del riesgo de un foco y el modelo ML a 24 h, y recuerda las limitaciones (puntos, no perímetros; probabilidad, no alerta oficial).
+La última sección, `/sources`, enumera las APIs y datos externos (NASA FIRMS, EFFIS, Open-Meteo, Nominatim/OpenStreetMap, INE y la cartografía base), explica el cálculo heurístico del riesgo de un foco y el modelo ML a 24 h, recuerda las limitaciones (puntos, no perímetros; probabilidad, no alerta oficial), muestra el estado del servicio en vivo y resume la política de privacidad (sin analítica ni terceros; una única cookie técnica, y solo en modo privado).
 
 El riesgo es un score de 0 a 1 que combina la temperatura de brillo del satélite, el viento y la humedad del combustible fino (fórmula de Simard). Se clasifica en `low`, `moderate`, `high` o `extreme`.
 
@@ -42,6 +44,8 @@ Hay cuatro servicios propios y dos de infraestructura, todos en `docker-compose.
 | `api` | FastAPI, dashboard, estadísticas y mapa de pronóstico (puerto 8080, solo en localhost) |
 | `kafka` | Broker en modo KRaft, sin ZooKeeper |
 | `postgres` | PostgreSQL 16 con PostGIS |
+| `caddy` | Solo con `--profile production`: HTTPS automático delante de la API |
+| `backup` | Solo con `--profile production`: `pg_dump` diario a `./backups` |
 
 Código:
 
@@ -54,8 +58,11 @@ src/firewatch/
 ├── ml/              # features, métricas, entrenamiento e inferencia del modelo a 24 h
 ├── api/             # app FastAPI, endpoints, esquemas, conexión a BD, autenticación, rate limit
 ├── static/          # páginas protegidas: dashboard, estadísticas, pronóstico, fuentes (+ Leaflet en vendor/)
-├── public/          # lo único servido sin sesión: script del login, tipografías y favicon
+├── public/          # lo único servido sin sesión: script del login, tipografías, favicon y página 404
 └── tests/
+deploy/
+├── Caddyfile        # proxy HTTPS del perfil production
+└── backup.sh        # bucle de pg_dump con retención
 ```
 
 ## Uso
@@ -126,6 +133,13 @@ python -m firewatch.runner process --max-empty-polls 3
 
 # Rellenar municipio y provincia de eventos antiguos
 python -m firewatch.runner geocode-backfill --limit 50
+
+# Completar hora, FRP, confianza, día/noche y satélite de focos guardados antes
+# de que se conservaran. Solo UPDATE de campos vacíos: sin Kafka, sin Nominatim.
+# --source debe ser el producto que generó esas filas (otros satélites tienen
+# otros centros de píxel). FIRMS NRT solo guarda ~4 meses: lo anterior queda "N/D".
+python -m firewatch.runner enrich-detections --start-date 2026-11-03 --end-date 2026-12-11
+python -m firewatch.runner enrich-detections --start-date 2026-07-01 --end-date 2026-11-02 --source VIIRS_SNPP_NRT
 
 # Borrar focos ya guardados fuera del ámbito (Portugal, sur de Francia)
 python -m firewatch.runner purge-out-of-scope --dry-run
@@ -264,18 +278,20 @@ polígonos son límites administrativos, no perímetros de incendio.
 
 ### API
 
-Salvo `/`, `/health`, `/health/db`, `/login`, `/auth/*` y `/public/*`, todo requiere sesión. Las páginas sin sesión redirigen a `/login` (303); las rutas `/api/v1/*` responden 401. Los parámetros inválidos (fecha mal formada, `bbox` fuera de rango, nivel de riesgo desconocido) devuelven 422, y una caída de PostgreSQL devuelve 503 sin detalles internos.
+Salvo `/`, `/health`, `/health/db`, `/robots.txt`, `/login`, `/auth/*` y `/public/*`, todo requiere sesión. Las páginas sin sesión redirigen a `/login` (303); las rutas `/api/v1/*` responden 401. Con `PUBLIC_ACCESS=true` (ver [Despliegue](#despliegue-en-producción)) las páginas y la API de lectura quedan abiertas y solo la ingesta sigue pidiendo clave. La API de lectura admite `API_RATE_LIMIT` peticiones por minuto y cliente (240 por defecto) y responde 429 con `Retry-After` al pasarse. Los parámetros inválidos (fecha mal formada, `bbox` fuera de rango, nivel de riesgo desconocido) devuelven 422, y una caída de PostgreSQL devuelve 503 sin detalles internos.
 
 | Endpoint | Descripción |
 |---|---|
 | `GET /api/v1/fire/events` | Focos. Filtros: `date`, `risk_level`, `min_risk_score`, `bbox` (`S,W,N,E`), `limit`. La cabecera `X-Total-Count` da el total sin `limit` |
+| `GET /api/v1/fire/events.csv` | Los mismos focos y filtros en CSV (UTF-8 con BOM, cabeceras y valores en español), sin el límite de 1000: hasta 100 000 filas |
 | `GET /api/v1/fire/stats` | Conteos por nivel de riesgo y score máximo, global o de un día (`?date=`) |
 | `GET /api/v1/fire/dates` | Fechas con datos, con total y riesgo máximo de cada una |
 | `GET /api/v1/fire/locality-stats` | Agregación por provincia y municipio; filtros `date`, `start_date`, `end_date`, `province`, `limit` |
 | `GET /api/v1/fire/provinces` | Provincias con focos (solo el ámbito vigilado), para el selector |
 | `GET /api/v1/fire/forecast` | Pronóstico ML provincial a 24 h; por defecto, la última `target_date` y el modelo más reciente. Filtros opcionales `date`, `model` |
 | `POST /api/v1/fire/ingest` | Lanza una ingesta manual (`?bbox=&date=`). Acepta sesión o la cabecera `X-API-Key`, para automatización. No está expuesto en el dashboard |
-| `GET /api/v1/meta` | Versión de la aplicación y configuración del mapa base |
+| `GET /api/v1/meta` | Versión, configuración del mapa base, modo público y si hay sesión |
+| `GET /api/v1/status` | Estado de los datos: último día con focos, horas desde la última escritura, pendientes de geocodificar y pronóstico vigente. `status` pasa a `degraded` (con la lista de `issues`) si la ingesta lleva más de 6 h parada o el pronóstico ha caducado |
 | `GET /dashboard` | Interfaz web (mapa de focos FIRMS) |
 | `GET /stats` | Interfaz web de estadísticas |
 | `GET /forecast` | Interfaz web del mapa provincial de pronóstico a 24 h |
@@ -288,39 +304,46 @@ python -m pytest
 python -m ruff check src
 ```
 
-Son 267 tests que no necesitan red ni contenedores: usan `httpx.MockTransport` y fakes en memoria para Kafka y la base de datos. GitHub Actions (`.github/workflows/ci.yml`) ejecuta ruff, pytest y la construcción de las cuatro imágenes en cada push y pull request.
+Son 286 tests que no necesitan red ni contenedores: usan `httpx.MockTransport` y fakes en memoria para Kafka y la base de datos. GitHub Actions (`.github/workflows/ci.yml`) ejecuta ruff, pytest y la construcción de las cuatro imágenes en cada push y pull request.
 
 ## Despliegue en producción
 
-La pila está pensada para una sola máquina con Docker. La API solo escucha en loopback (`127.0.0.1:${API_PORT}`), así que para publicarla hace falta un proxy inverso con HTTPS delante.
+La pila está pensada para una sola máquina con Docker. La API solo escucha en loopback (`127.0.0.1:${API_PORT}`); el perfil `production` de Compose añade lo que falta para publicarla:
 
-1. En `.env`:
+- **caddy**: proxy HTTPS con certificado de Let's Encrypt automático para `DOMAIN` (puertos 80 y 443). Tiene la IP fija `172.31.250.10` en la red `edge`, que solo comparte con la API.
+- **backup**: `pg_dump` diario a `./backups` (formato custom, restaurable con `pg_restore`), borrando las copias de más de `BACKUP_RETENTION_DAYS` días. La carpeta está en `.gitignore`.
+
+1. Apunta el DNS del dominio a la máquina y abre los puertos 80 y 443.
+2. En `.env`:
    - `APP_ENV=production`: desactiva `/docs`, `/redoc` y `/openapi.json`, y la API se niega a arrancar si `API_KEY` o `SESSION_SECRET` faltan, son iguales o son cortos (`SESSION_SECRET` ≥ 32 caracteres).
+   - `DOMAIN=firewatch.ejemplo.es` y `SITE_URL=https://firewatch.ejemplo.es`.
    - `SESSION_COOKIE_SECURE=true`: la cookie solo viaja por HTTPS y se activa HSTS.
-   - `FORWARDED_ALLOW_IPS=<IP del proxy>`: uvicorn solo acepta `X-Forwarded-For` de esa IP. El límite de intentos de login usa la IP del cliente; con `*` y el puerto accesible directamente, cualquiera podría saltárselo cambiando la cabecera.
-   - `NOMINATIM_USER_AGENT` con una URL o correo de contacto, como exige la política de uso de Nominatim.
+   - `FORWARDED_ALLOW_IPS=172.31.250.10`: uvicorn solo acepta `X-Forwarded-For` de Caddy. Los límites de peticiones usan la IP del cliente; con `*` cualquiera podría saltárselos cambiando la cabecera.
+   - `PUBLIC_ACCESS=true` si el mapa debe ser una web abierta (sin login); déjalo en `false` para un despliegue interno con clave. En modo público, `/robots.txt` permite indexar las páginas (no la API) y `/sitemap.xml` las enumera.
+   - `CONTACT_EMAIL` (aparece en `/sources`) y `NOMINATIM_USER_AGENT` con una URL o correo de contacto, como exige la política de uso de Nominatim.
    - `POSTGRES_PASSWORD` fuerte (solo se aplica al crear el volumen).
-2. Un proxy inverso mínimo con [Caddy](https://caddyserver.com/), que obtiene el certificado automáticamente:
+3. Arranca todo:
 
+   ```bash
+   docker compose --profile production up -d --build
+   docker compose ps
+   curl -fsS https://firewatch.ejemplo.es/health
+   curl -fsS https://firewatch.ejemplo.es/api/v1/status   # en modo público
    ```
-   firewatch.ejemplo.es {
-       reverse_proxy 127.0.0.1:8080
-   }
-   ```
 
-3. `docker compose up -d --build` y comprobar `docker compose ps` y `curl -fsS https://firewatch.ejemplo.es/health`.
+`GET /api/v1/status` sirve también para una sonda externa (Uptime Kuma, Healthchecks...): `"status": "degraded"` significa que la ingesta o el pronóstico se han parado aunque la web siga respondiendo.
 
-Seguridad incluida: cookie de sesión firmada `HttpOnly` + `SameSite=Strict` que se revoca en el servidor al cerrar sesión; la clave nunca se guarda en el navegador; límite de 5 intentos de login por minuto y cliente; cabeceras `Content-Security-Policy` (sin scripts inline ni CDN: Leaflet y las tipografías se sirven desde el propio servidor), `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy` y `Cache-Control: no-store` en la API.
+Seguridad incluida: cookie de sesión firmada `HttpOnly` + `SameSite=Strict` que se revoca en el servidor al cerrar sesión; la clave nunca se guarda en el navegador; límite de 5 intentos de login y de `API_RATE_LIMIT` lecturas por minuto y cliente; cabeceras `Content-Security-Policy` (sin scripts inline ni CDN: Leaflet y las tipografías se sirven desde el propio servidor), `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy` y `Cache-Control: no-store` en la API. Los recursos estáticos versionados (`?v=N`) se sirven con caché de un año e `immutable`, y las respuestas grandes van comprimidas con gzip.
 
 Mapa base: por defecto se usan las teselas *Dark Gray Canvas* de Esri, que no necesitan clave. Antes de un despliegue público, revisa los términos del proveedor o cambia `MAP_TILE_URL`, `MAP_LABELS_URL` y `MAP_TILE_ATTRIBUTION` (el host se añade solo a la CSP).
 
-Copias de seguridad: los focos viven solo en el volumen `pg_data`. Una copia diaria basta:
+Copias de seguridad: los focos viven solo en el volumen `pg_data`; `fire_predictions` se puede regenerar con `runner forecast`, pero `fire_events` no sin repetir el backfill (y FIRMS NRT solo guarda ~4 meses). Para probar el servicio de copias o hacer una a mano:
 
 ```bash
-docker compose exec -T postgres pg_dump -U firewatch -Fc firewatch > firewatch-$(date +%F).dump
+docker compose --profile production run --rm --no-deps backup once
+# Restaurar en una base vacía:
+docker compose exec -T postgres pg_restore -U firewatch -d firewatch --clean --if-exists < backups/firewatch-AAAAMMDDTHHMMSSZ.dump
 ```
-
-`fire_predictions` se puede regenerar con `runner forecast`, pero `fire_events` no sin repetir el backfill (y FIRMS NRT solo guarda ~4 meses).
 
 ## Atribución de datos
 

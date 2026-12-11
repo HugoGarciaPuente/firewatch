@@ -1,16 +1,18 @@
 """Aplicación FastAPI para FireWatch."""
 
-from pathlib import Path
-
 import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import psycopg2
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from firewatch.api import db
-from firewatch.api.auth import SESSION_COOKIE, require_page_session, verify_session
+from firewatch.api.auth import SESSION_COOKIE, require_page_reader, verify_session
 from firewatch.api.auth_routes import router as auth_router
 from firewatch.api.endpoints import automation_router, meta_router, router
 from firewatch.config import settings, tile_host_source
@@ -53,7 +55,38 @@ STATIC_DIR = PACKAGE_DIR / "static"
 # dashboard, por eso puede ser público mientras /static sigue protegido.
 PUBLIC_DIR = PACKAGE_DIR / "public"
 
+def _migrate_schema() -> None:
+    """
+    Aplica la migración idempotente de ``fire_events`` al arrancar la API.
+
+    El procesador la aplica también, pero si la API arranca antes que él tras
+    una actualización, /events pediría columnas que aún no existen y daría 500.
+    Si PostgreSQL no responde, se registra y se sigue: la API debe arrancar
+    igualmente y responder 503 hasta que la base vuelva.
+    """
+    from firewatch.services.processing import _ensure_table
+
+    try:
+        conn = psycopg2.connect(settings.POSTGRES_DSN, connect_timeout=5)
+    except psycopg2.Error as exc:
+        logger.warning("Schema migration skipped, database unavailable: %s", exc)
+        return
+    try:
+        _ensure_table(conn)
+    except psycopg2.Error as exc:
+        logger.warning("Schema migration failed: %s", exc)
+    finally:
+        conn.close()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _migrate_schema()
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="FireWatch",
     version=settings.APP_VERSION,
     docs_url=None if IS_PRODUCTION else "/docs",
@@ -64,10 +97,14 @@ Seguimiento de focos de incendio en España a partir de NASA FIRMS, con índice 
 riesgo meteorológico por foco y pronóstico provincial a 24 h.
 
 - Pipeline: NASA FIRMS -> Kafka -> PostgreSQL/PostGIS -> FastAPI
-- Autenticación: `POST /auth/login` con `X-API-Key` devuelve una cookie de sesión
-- `POST /api/v1/fire/ingest` acepta también `X-API-Key` directamente (automatización)
+- Acceso: con `PUBLIC_ACCESS=true` la lectura es libre; si no, `POST /auth/login`
+  con `X-API-Key` devuelve una cookie de sesión
+- `POST /api/v1/fire/ingest` exige siempre sesión o `X-API-Key` (automatización)
 """,
 )
+
+# JSON de focos y el GeoJSON provincial (~1 MB) se comprimen ~10x.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 app.include_router(auth_router)
 app.include_router(meta_router, prefix="/api/v1")
@@ -126,8 +163,10 @@ async def guard_static_assets(request: Request, call_next):
     El método ``mount()`` de Starlette no admite dependencias por montaje, por lo que este
     middleware cumple dicha función validando la cookie de sesión.
     """
-    if request.url.path.startswith("/static/") and not verify_session(
-        request.cookies.get(SESSION_COOKIE)
+    if (
+        request.url.path.startswith("/static/")
+        and not settings.PUBLIC_ACCESS
+        and not verify_session(request.cookies.get(SESSION_COOKIE))
     ):
         return JSONResponse(status_code=401, content={"detail": "Authentication required"})
     return await call_next(request)
@@ -150,10 +189,20 @@ async def security_headers(request: Request, call_next):
         headers.setdefault("Content-Security-Policy", CSP)
     if settings.SESSION_COOKIE_SECURE:
         headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    path = request.url.path
     # Las respuestas de la API dependen de la sesión: ningún proxy intermedio
     # debe guardarlas ni servírselas a otro usuario.
-    if request.url.path.startswith(("/api/", "/auth/")):
+    if path.startswith(("/api/", "/auth/")):
         headers.setdefault("Cache-Control", "no-store")
+    elif path.startswith(("/static/", "/public/")) and response.status_code == 200:
+        # Los recursos con ?v=N cambian de URL al cambiar de contenido: pueden
+        # quedarse un año. Los demás (vendor, fuentes, GeoJSON), un día.
+        # "private" en modo cerrado: /static exige sesión y no debe acabar en
+        # la caché de un proxy compartido.
+        scope = "public" if settings.PUBLIC_ACCESS or path.startswith("/public/") else "private"
+        max_age = 31536000 if "v=" in request.url.query else 86400
+        immutable = ", immutable" if max_age == 31536000 else ""
+        headers["Cache-Control"] = f"{scope}, max-age={max_age}{immutable}"
     return response
 
 
@@ -166,6 +215,33 @@ async def database_unavailable(request: Request, exc: psycopg2.OperationalError)
     """
     logger.warning("Database error on %s: %s", request.url.path, exc)
     return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
+
+
+def _wants_html(request: Request) -> bool:
+    path = request.url.path
+    if path.startswith(("/api/", "/auth/", "/static/", "/public/", "/health")):
+        return False
+    return "text/html" in request.headers.get("accept", "")
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, exc: StarletteHTTPException):
+    """
+    404 de página en HTML para personas; JSON para todo lo demás.
+
+    ``404.html`` vive en /public y no lleva datos: se puede servir sin sesión
+    aunque el despliegue sea privado. Las redirecciones (303 al login) y los
+    errores de la API conservan el formato de siempre.
+    """
+    if exc.status_code == 404 and _wants_html(request) and (PUBLIC_DIR / "404.html").exists():
+        return FileResponse(
+            PUBLIC_DIR / "404.html", status_code=404, headers={"Cache-Control": "no-cache"}
+        )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=getattr(exc, "headers", None),
+    )
 
 
 def _page(name: str) -> FileResponse:
@@ -183,28 +259,55 @@ def root():
     return RedirectResponse("/dashboard", status_code=303)
 
 
-@app.get("/dashboard", include_in_schema=False, dependencies=[Depends(require_page_session)])
+@app.get("/dashboard", include_in_schema=False, dependencies=[Depends(require_page_reader)])
 def dashboard():
-    """Dashboard GIS interactivo con mapa. Requiere sesión activa."""
+    """Mapa de focos. Requiere sesión salvo con PUBLIC_ACCESS."""
     return _page("index.html")
 
 
-@app.get("/stats", include_in_schema=False, dependencies=[Depends(require_page_session)])
+@app.get("/stats", include_in_schema=False, dependencies=[Depends(require_page_reader)])
 def stats_page():
-    """Sección de estadísticas agregadas por provincia y municipio. Requiere sesión."""
+    """Estadísticas por provincia y municipio."""
     return _page("stats.html")
 
 
-@app.get("/forecast", include_in_schema=False, dependencies=[Depends(require_page_session)])
+@app.get("/forecast", include_in_schema=False, dependencies=[Depends(require_page_reader)])
 def forecast_page():
-    """Mapa provincial de probabilidad de incendio a 24 h. Requiere sesión."""
+    """Mapa provincial de probabilidad de incendio a 24 h."""
     return _page("forecast.html")
 
 
-@app.get("/sources", include_in_schema=False, dependencies=[Depends(require_page_session)])
+@app.get("/sources", include_in_schema=False, dependencies=[Depends(require_page_reader)])
 def sources_page():
-    """Fuentes, APIs y metodología del sistema. Requiere sesión."""
+    """Fuentes, metodología, estado del servicio y privacidad."""
     return _page("sources.html")
+
+
+PAGES = ("/dashboard", "/stats", "/forecast", "/sources")
+
+
+@app.get("/robots.txt", include_in_schema=False, response_class=PlainTextResponse)
+def robots() -> str:
+    """Un despliegue privado no se indexa; uno público, todo salvo la API."""
+    if not settings.PUBLIC_ACCESS:
+        return "User-agent: *\nDisallow: /\n"
+    lines = ["User-agent: *", "Disallow: /api/", "Disallow: /auth/", "Disallow: /login", "Allow: /"]
+    if settings.SITE_URL:
+        lines.append(f"Sitemap: {settings.SITE_URL}/sitemap.xml")
+    return "\n".join(lines) + "\n"
+
+
+@app.get("/sitemap.xml", include_in_schema=False)
+def sitemap():
+    """Solo existe si el sitio es público y conoce su URL (SITE_URL)."""
+    if not (settings.PUBLIC_ACCESS and settings.SITE_URL):
+        raise HTTPException(status_code=404, detail="Not found")
+    urls = "".join(f"<url><loc>{settings.SITE_URL}{page}</loc></url>" for page in PAGES)
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>'
+    )
+    return PlainTextResponse(body, media_type="application/xml")
 
 
 @app.get("/health", include_in_schema=False)

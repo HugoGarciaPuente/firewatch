@@ -4,13 +4,18 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#141c21">
+  <meta name="description" content="Mapa de los focos de incendio detectados por satélite en España, día a día, con un índice de riesgo meteorológico por foco.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="FireWatch">
+  <meta property="og:description" content="Mapa de los focos de incendio detectados por satélite en España, día a día, con un índice de riesgo meteorológico por foco.">
   <title>Mapa de focos · FireWatch</title>
+  <meta property="og:title" content="Mapa de focos · FireWatch">
   <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
   <link rel="preload" href="/public/fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/public/fonts/barlow-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="/static/vendor/leaflet.markercluster/MarkerCluster.css">
-  <link rel="stylesheet" href="/static/style.css?v=24">
+  <link rel="stylesheet" href="/static/style.css?v=25">
 </head>
 <body>
   <a class="skip-link" href="#rail">Saltar a los filtros</a>
@@ -31,7 +36,7 @@
       <span class="status" id="system-status" role="status">
         <span class="status-dot"></span><span class="status-text">Conectando…</span>
       </span>
-      <button type="button" id="btn-logout" class="btn">Salir</button>
+      <button type="button" id="btn-logout" class="btn" hidden>Salir</button>
     </div>
   </header>
 
@@ -44,11 +49,6 @@
           <button type="button" class="chip" data-bbox="38.5,0.9,40.2,4.5" aria-pressed="false">Baleares</button>
           <button type="button" class="chip" data-bbox="27.5,-18.3,29.5,-13.3" aria-pressed="false">Canarias</button>
           <button type="button" class="chip" data-bbox="27.4,-18.7,43.9,4.7" aria-pressed="false">España</button>
-        </div>
-        <div class="map-panel" role="group" aria-label="Capas">
-          <span class="map-panel-label">Capas</span>
-          <button type="button" class="chip" id="layer-points" aria-pressed="true">Focos</button>
-          <button type="button" class="chip" id="layer-heat" aria-pressed="false">Densidad</button>
         </div>
         <div class="map-legend" aria-label="Leyenda de riesgo">
           <span class="legend-item"><span class="swatch lvl-extreme"></span>Extremo</span>
@@ -65,11 +65,19 @@
         <h2 class="visually-hidden" id="signature-title">Resumen del día</h2>
         <div class="signature-date">
           <strong id="signature-day">Cargando…</strong>
-          <span id="signature-max"></span>
+          <div class="day-nav" role="group" aria-label="Cambiar de día">
+            <button type="button" id="day-prev" class="btn btn-icon" aria-label="Día anterior con focos" aria-keyshortcuts="ArrowLeft" disabled>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button type="button" id="day-next" class="btn btn-icon" aria-label="Día siguiente con focos" aria-keyshortcuts="ArrowRight" disabled>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
         </div>
         <div class="signature-total">
           <span class="signature-number" id="kpi-total">–</span>
           <span class="signature-unit" id="signature-unit">focos</span>
+          <span class="signature-max" id="signature-max"></span>
         </div>
         <div class="signature-bar" id="signature-bar" role="img" aria-label="Distribución por nivel de riesgo"></div>
         <dl class="signature-legend">
@@ -78,7 +86,7 @@
           <div><dt><span class="swatch lvl-moderate"></span>Moderado</dt><dd id="kpi-moderate">0</dd></div>
           <div><dt><span class="swatch lvl-low"></span>Bajo</dt><dd id="kpi-low">0</dd></div>
         </dl>
-        <p class="signature-foot">Riesgo heurístico por foco: brillo del satélite, humedad del combustible y viento.</p>
+        <p class="signature-foot">Riesgo heurístico por foco: brillo del satélite, humedad del combustible y viento. <a href="/sources#riesgo">Cómo se calcula</a></p>
       </section>
 
       <section class="rail-section" aria-labelledby="calendar-title">
@@ -106,26 +114,6 @@
         </div>
       </section>
 
-      <section class="rail-section stack" aria-labelledby="filters-title">
-        <h2 class="visually-hidden" id="filters-title">Filtros</h2>
-        <div class="field">
-          <label for="filter-risk">Nivel de riesgo</label>
-          <select id="filter-risk" class="form-select" name="risk">
-            <option value="">Todos los niveles</option>
-            <option value="extreme">Extremo</option>
-            <option value="high">Alto</option>
-            <option value="moderate">Moderado</option>
-            <option value="low">Bajo</option>
-          </select>
-        </div>
-        <div class="field">
-          <div class="range-head">
-            <label for="filter-score" class="field-label">Score mínimo</label>
-            <output id="score-val" class="range-value" for="filter-score">0,00</output>
-          </div>
-          <input type="range" id="filter-score" name="min" min="0" max="1" step="0.05" value="0" class="form-range">
-        </div>
-      </section>
 
       <section class="rail-section" id="inspector-panel" aria-labelledby="inspector-title" hidden>
         <div class="inspector-head">
@@ -139,8 +127,21 @@
 
       <section class="rail-section" aria-labelledby="events-title">
         <div class="rail-title-row">
-          <h2 class="rail-title" id="events-title">Focos</h2>
-          <span class="rail-count" id="event-count" aria-live="polite"></span>
+          <h2 class="rail-title" id="events-title">Focos <span class="rail-count" id="event-count" aria-live="polite"></span></h2>
+          <a class="btn btn-small" id="btn-csv" href="/api/v1/fire/events.csv" download>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v8m0 0-3-3m3 3 3-3M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            CSV
+          </a>
+        </div>
+        <div class="field field-inline">
+          <label for="filter-risk">Nivel</label>
+          <select id="filter-risk" class="form-select" name="risk">
+            <option value="">Todos</option>
+            <option value="extreme">Extremo</option>
+            <option value="high">Alto</option>
+            <option value="moderate">Moderado</option>
+            <option value="low">Bajo</option>
+          </select>
         </div>
         <div id="events-list" class="events-list">
           <div class="placeholder">Cargando focos…</div>
@@ -150,9 +151,8 @@
   </main>
 
   <script src="/static/vendor/leaflet/leaflet.js"></script>
-  <script src="/static/vendor/leaflet.heat/leaflet-heat.js"></script>
   <script src="/static/vendor/leaflet.markercluster/leaflet.markercluster.js"></script>
-  <script src="/static/common.js?v=2"></script>
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/common.js?v=4"></script>
+  <script src="/static/app.js?v=25"></script>
 </body>
 </html>

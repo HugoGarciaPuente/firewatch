@@ -119,7 +119,7 @@ def test_sources_page_requires_session(authed):
 
     response = authed.get("/sources")
     assert response.status_code == 200
-    assert "Fuentes y método" in response.text
+    assert "Fuentes, método y estado" in response.text
     for source in ("NASA FIRMS", "EFFIS", "Open-Meteo", "Nominatim"):
         assert source in response.text
 
@@ -864,3 +864,220 @@ def test_stats_js_ignores_stale_filter_responses():
 
     assert "this.requestId += 1" in source
     assert "requestId !== this.requestId" in source
+
+
+# ---------------------------------------------------------------------------
+# Public read-only mode, crawlers and error pages
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def public_mode(monkeypatch):
+    from firewatch.config import settings
+
+    monkeypatch.setattr(settings, "PUBLIC_ACCESS", True)
+    monkeypatch.setattr(settings, "SITE_URL", "https://firewatch.example.org")
+    return settings
+
+
+def test_public_mode_opens_reads_but_never_ingest(public_mode, monkeypatch):
+    """PUBLIC_ACCESS publishes the read side only; launching FIRMS ingests stays keyed."""
+    from firewatch.api import endpoints as ep
+
+    scheduled = []
+    monkeypatch.setattr(ep, "_run_ingest", lambda *args: scheduled.append(args))
+    anonymous = TestClient(app)
+
+    for page in ("/dashboard", "/stats", "/forecast", "/sources", "/static/app.js"):
+        response = anonymous.get(page, follow_redirects=False)
+        assert response.status_code == 200, page
+
+    meta = anonymous.get("/api/v1/meta").json()
+    assert meta["public"] is True
+    assert meta["authenticated"] is False
+
+    assert anonymous.post("/api/v1/fire/ingest").status_code == 401
+    assert scheduled == []
+
+
+def test_public_mode_sends_the_login_page_to_the_dashboard(public_mode):
+    response = TestClient(app).get("/login", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/dashboard"
+
+
+def test_meta_reports_the_session_so_the_ui_can_offer_logout(authed):
+    meta = authed.get("/api/v1/meta").json()
+    assert meta["public"] is False
+    assert meta["authenticated"] is True
+
+
+def test_private_deployment_asks_crawlers_to_stay_out():
+    response = client.get("/robots.txt")
+    assert response.status_code == 200
+    assert response.text.splitlines() == ["User-agent: *", "Disallow: /"]
+    assert client.get("/sitemap.xml").status_code == 404
+
+
+def test_public_deployment_indexes_pages_but_not_the_api(public_mode):
+    robots = client.get("/robots.txt").text.splitlines()
+    assert "Disallow: /api/" in robots
+    assert "Disallow: /" not in robots
+    assert "Sitemap: https://firewatch.example.org/sitemap.xml" in robots
+
+    sitemap = client.get("/sitemap.xml")
+    assert sitemap.status_code == 200
+    assert "<loc>https://firewatch.example.org/forecast</loc>" in sitemap.text
+    assert "/login" not in sitemap.text
+
+
+def test_unknown_page_is_html_for_browsers_and_json_for_the_api():
+    page = client.get("/no-existe", headers={"Accept": "text/html"})
+    assert page.status_code == 404
+    assert page.headers["content-type"].startswith("text/html")
+    assert "Esta página no existe" in page.text
+
+    api = client.get("/api/v1/no-existe", headers={"Accept": "text/html"})
+    assert api.status_code == 404
+    assert api.headers["content-type"].startswith("application/json")
+
+
+def test_read_api_is_rate_limited_per_client(authed, monkeypatch):
+    from firewatch.api import ratelimit
+
+    monkeypatch.setattr(ratelimit.api_limiter, "limit", 2)
+    for _ in range(2):
+        assert authed.get("/api/v1/meta").status_code == 200
+
+    blocked = authed.get("/api/v1/meta")
+    assert blocked.status_code == 429
+    assert int(blocked.headers["retry-after"]) >= 1
+
+
+# ---------------------------------------------------------------------------
+# CSV export and service status
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedCursor:
+    """Answers fetchone/fetchall from a script, and records every query."""
+
+    def __init__(self, log, one=(), many=()):
+        self._log = log
+        self._one = list(one)
+        self._many = many
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self._log.append((sql, params))
+
+    def fetchone(self):
+        return self._one.pop(0)
+
+    def fetchall(self):
+        return self._many
+
+
+def _scripted_db(monkeypatch, one=(), many=()):
+    from firewatch.api import endpoints as ep
+
+    log: list = []
+    cursor = _ScriptedCursor(log, one, many)
+
+    class Conn:
+        def cursor(self, *args, **kwargs):
+            return cursor
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ep.psycopg2, "connect", lambda *args, **kwargs: Conn())
+    return log
+
+
+def test_csv_export_is_spanish_filtered_and_formula_safe(authed, monkeypatch):
+    from datetime import date
+
+    log = _scripted_db(
+        monkeypatch,
+        many=[
+            (date(2026, 12, 9), 211, 43.52344, -5.72581, "=HYPERLINK(\"x\")", "Asturias",
+             "moderate", 0.4804, 341.09, 3.1, "nominal", "N", "N20"),
+            (date(2026, 12, 9), None, 40.1, -3.2, None, None,
+             "low", 0.1, None, None, None, None, None),
+        ],
+    )
+
+    response = authed.get("/api/v1/fire/events.csv?date=2026-12-09&risk_level=moderate")
+
+    assert response.status_code == 200
+    assert response.headers["content-disposition"] == (
+        'attachment; filename="firewatch-focos-2026-12-09.csv"'
+    )
+    assert response.text.startswith("﻿")  # Excel needs the BOM to read UTF-8
+    lines = response.text.lstrip("﻿").splitlines()
+    assert lines[0].startswith("fecha_utc,hora_utc,latitud,longitud,municipio")
+    # "211" is 02:11 UTC; codes become Spanish labels; the formula is neutralised.
+    assert lines[1] == (
+        "2026-12-09,02:11,43.52344,-5.72581,\"'=HYPERLINK(\"\"x\"\")\",Asturias,"
+        "moderado,0.4804,341.09,3.10,normal,noche,NOAA-20"
+    )
+    assert lines[2] == "2026-12-09,,40.10000,-3.20000,,,bajo,0.1000,,,,,"
+    sql, params = log[0]
+    assert "2026-12-09" in params and "moderate" in params
+
+
+def test_csv_export_rejects_bad_filters_before_querying(authed, monkeypatch):
+    log = _scripted_db(monkeypatch)
+    assert authed.get("/api/v1/fire/events.csv?date=09/12/2026").status_code == 422
+    assert log == []
+
+
+def test_status_is_ok_when_data_and_forecast_are_fresh(authed, monkeypatch):
+    from datetime import date, datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    tomorrow = date.today() + timedelta(days=1)
+    _scripted_db(
+        monkeypatch,
+        one=[
+            (date.today(), now - timedelta(minutes=20), 19729, 3),
+            (True,),
+            (tomorrow, now - timedelta(hours=1)),
+        ],
+    )
+
+    body = authed.get("/api/v1/status").json()
+
+    assert body["status"] == "ok"
+    assert body["issues"] == []
+    assert body["events_total"] == 19729
+    assert body["pending_geocoding"] == 3
+    assert body["forecast_target_date"] == tomorrow.isoformat()
+    assert body["ingest_lag_hours"] < 1
+
+
+def test_status_is_degraded_when_ingest_stalls_and_no_forecast_exists(authed, monkeypatch):
+    from datetime import date, datetime, timedelta, timezone
+
+    stale = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=30)
+    log = _scripted_db(
+        monkeypatch,
+        one=[(date(2026, 12, 1), stale, 100, 0), (False,)],
+    )
+
+    body = authed.get("/api/v1/status").json()
+
+    assert body["status"] == "degraded"
+    assert body["issues"] == ["No llegan focos nuevos desde hace 30 h", "Todavía no hay pronóstico"]
+    # The table check short-circuits: fire_predictions is never queried when absent.
+    assert not any("FROM fire_predictions" in sql for sql, _ in log)
+
+
+def test_status_requires_a_reader():
+    assert client.get("/api/v1/status").status_code == 401

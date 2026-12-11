@@ -6,6 +6,7 @@
 firewatch/
 ├── .github/workflows/ci.yml   # ruff + pytest + build of the 4 image targets
 ├── Dockerfile                 # One Dockerfile, 4 targets: acquisition/processing/forecast/api
+├── deploy/                    # Caddyfile (HTTPS proxy) + backup.sh (pg_dump loop), profile "production"
 ├── .dockerignore              # Keeps .env and tests out of the image
 ├── docker-compose.yml          # 6 services; each app service names its build target
 ├── .env.example                # Environment variables template
@@ -53,7 +54,7 @@ firewatch/
 │   │   │   ├── schemas.py      # Pydantic response models
 │   │   │   ├── main.py         # FastAPI app, security headers/CSP, /static guard, /public
 │   │   │   └── endpoints.py    # API endpoints (+ /meta, automation ingest)
-│   │   ├── public/             # The ONLY unauthenticated assets: login.js, fonts, favicon
+│   │   ├── public/             # The ONLY unauthenticated assets: login.js, fonts, favicon, 404.html
 │   │   ├── static/             # Dashboard assets (session-guarded)
 │   │   │   ├── index.html
 │   │   │   ├── stats.html      # Statistics section (session-guarded)
@@ -64,7 +65,8 @@ firewatch/
 │   │   │   ├── app.js
 │   │   │   ├── stats.js
 │   │   │   ├── forecast.js
-│   │   │   ├── vendor/         # Leaflet + markercluster + heat, self-hosted (no CDN)
+│   │   │   ├── sources.js      # Service status + contact on /sources
+│   │   │   ├── vendor/         # Leaflet + markercluster, self-hosted (no CDN)
 │   │   │   ├── data/spain-provinces.geojson  # 52 INE province boundaries
 │   │   │   └── style.css
 │   │   └── tests/              # Test suite (mocked, no live calls)
@@ -122,14 +124,17 @@ the country allowlist.
 - `docker compose logs -f refresh` - Watch the FIRMS refresh loop
 - `docker compose logs -f forecast` - Watch the 3 h forecast worker
 - `docker compose ps` - Confirm the six services are up (only `api`, `postgres` and `kafka` expose a healthcheck)
+- `docker compose --profile production up -d --build` - Same plus `caddy` (HTTPS) and `backup` (daily pg_dump to ./backups)
+- `docker compose --profile production run --rm --no-deps backup once` - One backup now
 - `pip install -e .` or `pip install -r requirements-dev.txt` - Local dev setup
-- `python -m pytest` - Run tests (267 tests, no live services required)
+- `python -m pytest` - Run tests (286 tests, no live services required)
 - `python -m ruff check src` - Static checks
 - `python -m firewatch.runner ingest` - One-shot FIRMS fetch -> Kafka
 - `python -m firewatch.runner backfill --start-date D --end-date D` - Historical load (one request per day)
 - `python -m firewatch.runner daily --days 3 --interval-minutes 30` - Loop that keeps data fresh
 - `python -m firewatch.runner process` - Consumer -> PostGIS (continuous)
 - `python -m firewatch.runner geocode-backfill --limit N` - Fill in missing localities (rate-limited)
+- `python -m firewatch.runner enrich-detections --start-date D --end-date D [--source P]` - Fill hour/FRP/confidence/day-night/satellite of stored rows (UPDATE only, no Kafka/Nominatim)
 - `python -m firewatch.runner purge-out-of-scope [--dry-run]` - Delete stored points whose geocoded country is outside `FIREWATCH_COUNTRY_CODES` (idempotent)
 - `python -m firewatch.runner normalize-provinces [--dry-run]` - Rename stored `locality.province` to the INE catalogue name (no network, idempotent)
 - `python -m firewatch.runner labels --min-area-ha 1` - Import EFFIS confirmed fires (needs `psycopg2`)
@@ -338,8 +343,9 @@ the country allowlist.
   the refresh is the entire point.
 - **Auth: one shared API key, exchanged for a session cookie.** The browser
   never holds the key. `require_api_key` guards `POST /auth/login`;
-  `require_session` guards every `/api/v1/fire/*` route (401);
-  `require_page_session` guards the HTML pages and answers 303 to `/login`;
+  `require_reader` guards every `/api/v1/fire/*` route, `/meta` and `/status`
+  (401; a session, or nothing with `PUBLIC_ACCESS`);
+  `require_page_reader` guards the HTML pages and answers 303 to `/login`;
   `require_session_or_api_key` guards `POST /api/v1/fire/ingest` so automation
   can call it with `X-API-Key`.
 - **Logout revokes the token server-side, in memory.** Sessions carry a `jti`;
@@ -376,9 +382,24 @@ the country allowlist.
   its CSS and may only load from `/public` (its script, fonts, favicon), which is
   the one public mount. Never move anything from `static/` to `public/` to "fix"
   the login page: whatever lives in `public/` is readable without a session.
-- **`/static/index.html` must never be publicly reachable.** Serving the
-  dashboard shell without auth reduces the gate to a client-side JS redirect,
-  which anyone bypasses by disabling JavaScript.
+- **`/static/index.html` must never be publicly reachable while the deployment
+  is private.** Serving the dashboard shell without auth reduces the gate to a
+  client-side JS redirect, which anyone bypasses by disabling JavaScript.
+- **`PUBLIC_ACCESS=true` is the only way to open the site, and it opens reads
+  only.** It is checked at request time by `require_reader` (API),
+  `require_page_reader` (pages) and the `/static` middleware; nothing is moved to
+  `public/`. Ingest keeps `require_session_or_api_key`, `/login` redirects to the
+  dashboard, `/robots.txt` allows indexing (minus `/api/`, `/auth/`, `/login`)
+  and `/sitemap.xml` exists only with `SITE_URL`. The default stays private: do
+  not flip it in code or tests outside a fixture.
+- **The read API is rate-limited per client IP** (`API_RATE_LIMIT`, 240/min)
+  by `enforce_api_rate_limit`, declared before `require_reader` in
+  `READER_GUARDS` so an anonymous flood is cut before any database work.
+  `reset_login_limiter()` resets both limiters; conftest calls it.
+- **404s are HTML for browsers and JSON for `/api/`.** The handler serves
+  `public/404.html` (self-contained, like the login page) only when the client
+  accepts HTML and the path is not under `/api/`; it keeps the headers of other
+  HTTP errors so the 303 to `/login` still works.
 - **The ML dependencies live in the forecast tier, not in the web or ingestion
   tiers.** `requirements/forecast.txt` installs `pandas` and `scikit-learn` for
   the `forecast` worker; `pyproject.toml` keeps them under `dev` for host
@@ -447,12 +468,55 @@ the country allowlist.
   all 52 features. The map uses calibrated probability; the list is ranked by raw
   score.
 - **`/sources` is a citation page, not another dashboard.** It serves
-  `sources.html` and has no data calls; the only script is the inline logout
-  handler. It must stay linked from every protected shell (`index.html`,
-  `stats.html`, `forecast.html`) and behind `require_session`, like the other
-  pages. The page is the place to update API names, licences and the short
+  `sources.html`; its only data calls are `GET /api/v1/status` (the "Estado del
+  servicio" panel) and `/meta` for `CONTACT_EMAIL`, both in `sources.js`. It
+  also holds the privacy notes (no analytics, one technical cookie only in
+  private mode, Esri sees tile requests). It must stay linked from every page
+  shell (`index.html`, `stats.html`, `forecast.html`) and behind
+  `require_page_reader`, like the other pages. The page is the place to update API names, licences and the short
   explanations of the heuristic risk score and the ML forecast; do not duplicate
   those claims in the dashboard.
+- **`GET /api/v1/status` is the health of the data, not of the process.**
+  `/health` only says uvicorn answers. `/status` reports `degraded` when no row
+  was written for `INGEST_STALE_HOURS` (6 h, the refresh runs every 30 min) or
+  the latest forecast target is in the past, with Spanish `issues` that the
+  top-bar badge and `/sources` show. It only reads `fire_predictions` after
+  `to_regclass` confirms the table exists.
+- **FIRMS detection details are stored, not used by the score.** `acq_time`
+  (HHMM int), `frp`, `confidence` (low/nominal/high; VIIRS letters, MODIS
+  percent 30/80), `daynight` and `satellite` are columns added by
+  `_ensure_table`; the upsert uses `COALESCE` so a reissue without them cannot
+  blank them. The API also runs `_ensure_table` at startup (lifespan) so a new
+  API image never queries columns the processor has not created yet. Rows stored
+  before these columns exist are filled with `runner enrich-detections`, which
+  must use the product that produced them: NOAA-20 from 2026-11-03, SNPP NRT for
+  Jul-Nov 2 (NOAA-21 for Jul 11-16), SNPP SP for June. NRT keeps ~4 months, so
+  older July/August rows stay NULL and the UI shows "N/D": that is honest, not a
+  bug.
+- **The processor reuses a stored locality before geocoding.**
+  `stored_locality` reads `locality` by the natural key; only a miss reaches
+  Nominatim. Without it every restart re-geocoded the reissued trailing window at
+  1 req/s. Any error in that lookup falls back to geocoding, never to skipping.
+- **The CSV export is for spreadsheets.** `GET /api/v1/fire/events.csv` takes the
+  same filters as `/events`, has no 1000-row cap (`CSV_MAX_ROWS` 100k), writes a
+  UTF-8 BOM, Spanish headers and Spanish values (`moderado`, `normal`, `noche`,
+  `NOAA-20`) while the JSON API keeps the codes, and prefixes cells starting with
+  `= + - @` with `'` (formula injection). Do not drop that guard: place names come
+  from a third party.
+- **There is no density/heat layer, on purpose.** It was removed with
+  `vendor/leaflet.heat`: blurring isolated pixel centres suggests an affected
+  area nobody measured, the same reason there are no polygons. The min-score
+  slider went too (the level filter covers it).
+- **Dashboard state lives in the URL.** `?date=&risk=&focus=lat,lon` (5
+  decimals) is written with `history.replaceState`; a shared link reopens the
+  fire. The focus is applied from markercluster's `chunkProgress` when
+  `total > 0`: the group also reports 0/0 when it is added to the map, and
+  consuming the focus then loses it.
+- **The production profile is opt-in and does not touch the main network.**
+  `caddy` sits on the `edge` network with the fixed IP `172.31.250.10`, which is
+  what `FORWARDED_ALLOW_IPS` must name; the api joins `edge` as well. `backup`
+  writes `./backups` (gitignored: dumps contain every ingested row) via
+  `deploy/backup.sh`, renaming `.partial` only on success.
 - **`/data/` is gitignored and regenerable.** The panel (186k rows), the weather
   CSV and the `.joblib` artifacts do not belong in the repository. Rebuild them
   with `runner panel`, `runner province-weather` and `python -m

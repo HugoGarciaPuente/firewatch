@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel
 
 from firewatch.api.auth import (
@@ -104,6 +104,9 @@ def session_status(
 @router.get("/login", include_in_schema=False)
 def login_page():
     """Sirve la página de login. Debe permanecer público o nadie podría autenticarse."""
+    if settings.PUBLIC_ACCESS:
+        # Sin nada que desbloquear en el navegador, el formulario solo confunde.
+        return RedirectResponse("/dashboard", status_code=303)
     login_html = STATIC_DIR / "login.html"
     if not login_html.exists():
         raise HTTPException(status_code=404, detail="Login page not found")

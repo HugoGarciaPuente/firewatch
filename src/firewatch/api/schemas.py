@@ -38,6 +38,11 @@ class FireEvent(BaseModel):
     scan: float | None = None
     track: float | None = None
     acquisition_date: date | None = None
+    acq_time: str | None = Field(None, description="Hora del sobrevuelo, HH:MM UTC")
+    frp: float | None = Field(None, description="Potencia radiativa del fuego (MW)")
+    confidence: str | None = Field(None, description="Confianza de FIRMS: low, nominal o high")
+    daynight: str | None = Field(None, description="D (día) o N (noche)")
+    satellite: str | None = Field(None, description="Satélite que detectó el foco")
     updated_at: datetime | None = None
     risk_level: str | None = Field(None, description="low, moderate, high o extreme")
     risk_score: float | None = Field(None, ge=0, le=1)
@@ -176,3 +181,25 @@ class AppMeta(BaseModel):
     name: str
     version: str
     tiles: MapTiles
+    public: bool = Field(description="Lectura sin sesión (PUBLIC_ACCESS)")
+    authenticated: bool = Field(description="La petición trae una sesión válida")
+    contact_email: str | None = None
+
+
+class ServiceStatus(BaseModel):
+    """Frescura de cada parte del sistema, para operadores y para la portada."""
+
+    status: Literal["ok", "degraded"]
+    checked_at: datetime
+    last_detection_date: date | None = Field(
+        None, description="Último día UTC con focos en la base de datos"
+    )
+    last_ingest_at: datetime | None = Field(
+        None, description="Última escritura del procesador (UTC)"
+    )
+    ingest_lag_hours: float | None = None
+    events_total: int
+    pending_geocoding: int = Field(description="Focos aún sin localidad resuelta")
+    forecast_target_date: date | None = None
+    forecast_generated_at: datetime | None = None
+    issues: list[str] = Field(default_factory=list)

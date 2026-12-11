@@ -242,6 +242,25 @@ async def require_page_session(
     return "session"
 
 
+async def require_reader(firewatch_session: Optional[str] = Cookie(default=None)) -> str:
+    """
+    Lectura de datos: libre con ``PUBLIC_ACCESS``, con sesión en otro caso.
+
+    Solo para endpoints GET que el dashboard consume. Nada que escriba o que
+    dispare trabajo externo (la ingesta) puede colgar de esta dependencia.
+    """
+    if settings.PUBLIC_ACCESS:
+        return "public"
+    return await require_session(firewatch_session)
+
+
+async def require_page_reader(firewatch_session: Optional[str] = Cookie(default=None)) -> str:
+    """Como :func:`require_reader`, pero redirige al login en las páginas HTML."""
+    if settings.PUBLIC_ACCESS:
+        return "public"
+    return await require_page_session(firewatch_session)
+
+
 async def require_session_or_api_key(
     request: Request,
     firewatch_session: Optional[str] = Cookie(default=None),

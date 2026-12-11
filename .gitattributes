@@ -1,0 +1,4 @@
+# Scripts mounted into Linux containers must keep LF: with CRLF, /bin/sh reads
+# "set -eu\r" and the backup service dies on its first line.
+*.sh text eol=lf
+deploy/Caddyfile text eol=lf

@@ -315,6 +315,10 @@ button {
   background: var(--danger);
 }
 
+.status-dot.warning {
+  background: var(--risk-moderate);
+}
+
 /* ------------------------------------------------------------------ */
 /* Controles                                                           */
 /* ------------------------------------------------------------------ */
@@ -369,6 +373,17 @@ button {
 .btn-icon {
   width: 34px;
   padding: 0;
+}
+
+.btn-small {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
+.btn-small svg {
+  width: 14px;
+  height: 14px;
 }
 
 .chip {
@@ -445,23 +460,6 @@ button {
 
 .form-input[type='date']::-webkit-calendar-picker-indicator {
   filter: invert(0.75);
-  cursor: pointer;
-}
-
-.range-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-}
-
-.range-value {
-  font-weight: 600;
-  color: var(--text);
-}
-
-.form-range {
-  width: 100%;
-  accent-color: var(--accent);
   cursor: pointer;
 }
 
@@ -573,12 +571,6 @@ button {
   background: rgba(20, 28, 33, 0.92);
 }
 
-.map-panel-label {
-  padding: 0 4px 0 6px;
-  color: var(--text-muted);
-  font-size: 13px;
-}
-
 .map-panel .chip {
   background: transparent;
 }
@@ -679,11 +671,36 @@ button {
   color: var(--text-muted);
 }
 
+.signature-date {
+  align-items: center;
+}
+
 .signature-date strong {
   color: var(--text);
   font-family: var(--font-display);
   font-size: 22px;
   font-weight: 600;
+}
+
+.day-nav {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.day-nav .btn-icon {
+  width: 30px;
+  min-height: 30px;
+}
+
+.signature-max {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.signature-foot a {
+  color: var(--accent);
 }
 
 .signature-total {
@@ -1002,6 +1019,51 @@ button {
 
 .facts .warn {
   color: var(--risk-high);
+}
+
+.facts-title {
+  margin: 14px 0 8px;
+  color: var(--text-muted);
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.inspector-note {
+  min-height: 1.2em;
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.field-inline {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.field-inline label {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.field-inline .form-select {
+  flex: 1;
+}
+
+.rail-title .rail-count {
+  margin-left: 6px;
+  font-family: var(--font-body);
+  font-weight: 400;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1927,10 +1989,6 @@ button {
     padding: 3px 9px;
   }
 
-  .map-panel-label {
-    display: none;
-  }
-
   .map-legend {
     display: none;
   }
@@ -1957,5 +2015,58 @@ button {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Estado del servicio (/sources)                                      */
+/* ------------------------------------------------------------------ */
+
+.status-panel {
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.status-headline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  font-weight: 600;
+}
+
+.status-headline.warn {
+  color: var(--risk-moderate);
+}
+
+.status-issues {
+  margin: 0 0 14px;
+  padding-left: 20px;
+  color: var(--text-muted);
+}
+
+.status-facts {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-bottom: 12px;
+}
+
+.status-facts .warn dd {
+  color: var(--risk-moderate);
+}
+
+.contact {
+  margin-top: 16px;
+  color: var(--text-muted);
+}
+
+.contact a {
+  color: var(--accent);
+}
+
+@media (max-width: 900px) {
+  .status-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

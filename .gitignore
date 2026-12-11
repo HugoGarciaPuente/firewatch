@@ -37,6 +37,9 @@ logs/
 /data/
 *.joblib
 
+# Database dumps written by the `backup` service (contain all ingested data).
+/backups/
+
 # Editors / OS
 .vscode/
 .idea/

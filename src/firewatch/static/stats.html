@@ -4,11 +4,16 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#141c21">
+  <meta name="description" content="Estadísticas de focos de incendio detectados por satélite en España, por provincia, municipio y día.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="FireWatch">
+  <meta property="og:description" content="Estadísticas de focos de incendio detectados por satélite en España, por provincia, municipio y día.">
   <title>Estadísticas · FireWatch</title>
+  <meta property="og:title" content="Estadísticas · FireWatch">
   <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
   <link rel="preload" href="/public/fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/public/fonts/barlow-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/static/style.css?v=24">
+  <link rel="stylesheet" href="/static/style.css?v=25">
 </head>
 <body>
   <a class="skip-link" href="#main">Saltar al contenido</a>
@@ -29,7 +34,7 @@
       <span class="status" id="system-status" role="status">
         <span class="status-dot"></span><span class="status-text">Conectando…</span>
       </span>
-      <button type="button" id="btn-logout" class="btn">Salir</button>
+      <button type="button" id="btn-logout" class="btn" hidden>Salir</button>
     </div>
   </header>
 
@@ -145,7 +150,7 @@
     </p>
   </main>
 
-  <script src="/static/common.js?v=2"></script>
+  <script src="/static/common.js?v=4"></script>
   <script src="/static/stats.js?v=7"></script>
 </body>
 </html>

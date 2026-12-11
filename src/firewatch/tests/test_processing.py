@@ -1,5 +1,7 @@
 """Tests for the processing service (no Kafka/Postgres required)."""
 
+import json
+
 import pytest
 from kafka.structs import OffsetAndMetadata, TopicPartition
 
@@ -9,6 +11,8 @@ from firewatch.services.processing import (
     OutOfScope,
     _ensure_table,
     consume_and_process,
+    detection_details,
+    enrich_detections,
     normalize_stored_provinces,
     purge_out_of_scope,
     record_to_row,
@@ -668,3 +672,122 @@ def test_normalize_stored_provinces_dry_run_writes_nothing():
     assert normalize_stored_provinces(conn, dry_run=True) == 45
     assert conn.commits == 0
     assert not any(sql.lstrip().startswith("UPDATE") for sql, _ in conn.log)
+
+
+# ---------------------------------------------------------------------------
+# FIRMS detection details (hour, FRP, confidence, day/night, satellite)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        # VIIRS: acq_time without zero padding, letter confidence, lower-case D/N.
+        (
+            {"acq_time": "211", "frp": "12.5", "confidence": "n", "daynight": "n", "satellite": "N20"},
+            (211, 12.5, "nominal", "N", "N20"),
+        ),
+        # MODIS: percent confidence, thresholds 30/80.
+        ({"acq_time": 1405, "confidence": 85, "daynight": "D"}, (1405, None, "high", "D", None)),
+        ({"confidence": "10"}, (None, None, "low", None, None)),
+        # Malformed values are dropped field by field, never the whole record.
+        (
+            {"acq_time": "2460", "frp": "n/a", "confidence": "??", "daynight": "X"},
+            (None, None, None, None, None),
+        ),
+    ],
+)
+def test_detection_details_parses_firms_fields(record, expected):
+    assert detection_details(record) == expected
+
+
+class _LookupCursor(FakeCursor):
+    """FakeCursor whose SELECT returns a stored locality."""
+
+    def __init__(self, log, stored):
+        super().__init__(log)
+        self._stored = stored
+
+    def fetchone(self):
+        return (self._stored,)
+
+
+class _LookupConn(FakeConn):
+    def __init__(self, stored):
+        super().__init__()
+        self._stored = stored
+
+    def cursor(self):
+        return _LookupCursor(self.log, self._stored)
+
+
+def test_consumer_reuses_a_stored_locality_instead_of_geocoding_again():
+    """FIRMS reissues recent days; resolved points must not spend Nominatim's 1 req/s."""
+    stored = {"locality": "Gijón", "province": "Asturias", "country_code": "es"}
+
+    class CountingGeocode:
+        calls = 0
+
+        def get_location(self, lat, lon):
+            CountingGeocode.calls += 1
+            return None
+
+    record = {
+        "acq_date": "2026-12-09", "latitude": 43.52344, "longitude": -5.72581,
+        "acq_time": "1407", "frp": "3.1", "confidence": "n", "daynight": "D", "satellite": "N20",
+    }
+    conn = _LookupConn(stored)
+    consumer = FakeConsumer([{("firms-ingest", 0): [FakeMessage(record)]}])
+
+    processed = consume_and_process(
+        consumer=consumer,
+        conn=conn,
+        batch_limit=1,
+        weather_client=StubWeather(),
+        geocode_client=CountingGeocode(),
+    )
+
+    assert processed == 1
+    assert CountingGeocode.calls == 0
+    upsert = next(
+        params for kind, sql, params in conn.log
+        if kind == "execute" and "INSERT INTO fire_events" in sql
+    )
+    # The stored locality is written back, and the detection details travel
+    # in the upsert right after the base row.
+    assert json.loads(upsert[-1]) == stored
+    start = list(upsert).index(1407)
+    assert tuple(upsert[start : start + 5]) == (1407, 3.1, "nominal", "D", "N20")
+    assert upsert[-3] == pytest.approx(-5.72581)  # still ST_MakePoint x
+
+
+class _RowcountCursor(FakeCursor):
+    rowcount = 1
+
+
+class _RowcountConn(FakeConn):
+    def cursor(self):
+        return _RowcountCursor(self.log)
+
+
+def test_enrich_detections_only_fills_missing_fields_of_existing_rows():
+    conn = _RowcountConn()
+    records = [
+        {"acq_date": "2026-12-09", "latitude": 43.5, "longitude": -5.7,
+         "acq_time": "1407", "frp": "3.1", "confidence": "h", "daynight": "D", "satellite": "N20"},
+        {"acq_date": "2026-12-09", "latitude": 41.0, "longitude": -4.0},  # nothing to add
+        {"acq_date": "2026-12-09", "acq_time": "1407"},  # no coordinates: skipped
+    ]
+
+    updated = enrich_detections(conn, records)
+
+    statements = [(sql, params) for kind, sql, params in conn.log if kind == "execute"]
+    assert updated == 1
+    assert len(statements) == 1
+    sql, params = statements[0]
+    assert sql.lstrip().startswith("UPDATE fire_events")
+    assert "INSERT" not in sql  # never creates points
+    assert "COALESCE(frp, %s)" in sql  # never overwrites a stored value
+    assert params[:5] == (1407, 3.1, "high", "D", "N20")
+    assert params[5:] == ("2026-12-09", 43.5, -5.7)
+    assert conn.commits == 1

@@ -167,6 +167,20 @@ class Settings:
     )
     MAP_MAX_ZOOM: int = int(os.getenv("MAP_MAX_ZOOM", "16"))
 
+    # Acceso de lectura. Con PUBLIC_ACCESS=true las páginas y los GET de la API
+    # se sirven sin sesión (un mapa público de focos: los datos de FIRMS son
+    # abiertos). La ingesta manual sigue exigiendo sesión o X-API-Key. Por defecto
+    # es privado: abrir los datos debe ser una decisión explícita del operador.
+    PUBLIC_ACCESS: bool = os.getenv("PUBLIC_ACCESS", "false").lower() in ("true", "1", "yes")
+    # Peticiones por minuto y cliente a la API de lectura. Las páginas hacen unas
+    # pocas por interacción; el límite solo frena a quien descarga en bucle.
+    API_RATE_LIMIT: int = int(os.getenv("API_RATE_LIMIT", "240"))
+    # URL pública (https://firewatch.example.es), sin barra final. Opcional: con
+    # ella se publican sitemap.xml y la URL canónica en robots.txt.
+    SITE_URL: str = os.getenv("SITE_URL", "").rstrip("/")
+    # Contacto del responsable del despliegue, visible en /sources. Opcional.
+    CONTACT_EMAIL: str = os.getenv("CONTACT_EMAIL", "")
+
     # Autenticación (ver api/auth.py). API_KEY es la clave de operador compartida;
     # SESSION_SECRET firma las cookies del navegador y debe ser un secreto *distinto*,
     # para que la filtración de uno no comprometa el otro.

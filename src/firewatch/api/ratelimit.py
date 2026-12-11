@@ -17,6 +17,7 @@ from typing import DefaultDict, Tuple
 from fastapi import HTTPException, Request, status
 
 from firewatch.api.auth import client_address as _client_address
+from firewatch.config import settings
 
 # Política por defecto: 5 intentos de login por minuto por cliente. Suficiente para que un
 # usuario que se equivoque al teclear no quede bloqueado, y suficientemente restrictivo
@@ -28,13 +29,19 @@ DEFAULT_WINDOW_SECONDS = 60.0
 class RateLimiter:
     """Contador de ventana fija indexado por dirección de cliente."""
 
-    def __init__(self, limit: int = DEFAULT_LIMIT, window_seconds: float = DEFAULT_WINDOW_SECONDS):
+    def __init__(
+        self,
+        limit: int = DEFAULT_LIMIT,
+        window_seconds: float = DEFAULT_WINDOW_SECONDS,
+        message: str = "Too many authentication attempts.",
+    ):
         if limit < 1:
             raise ValueError("limit must be >= 1")
         if window_seconds <= 0:
             raise ValueError("window_seconds must be > 0")
         self.limit = limit
         self.window_seconds = window_seconds
+        self.message = message
         self._hits: DefaultDict[str, list[float]] = defaultdict(list)
         self._lock = threading.Lock()
 
@@ -96,10 +103,7 @@ class RateLimiter:
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=(
-                    f"Too many authentication attempts. Try again in "
-                    f"{int(retry_after) + 1} seconds."
-                ),
+                detail=f"{self.message} Try again in {int(retry_after) + 1} seconds.",
                 headers={
                     "Retry-After": str(int(retry_after) + 1),
                     "X-RateLimit-Limit": str(self.limit),
@@ -112,7 +116,21 @@ class RateLimiter:
 # Instancia única compartida por las rutas de autenticación a nivel de módulo.
 login_limiter = RateLimiter()
 
+# Lectura de datos. Con PUBLIC_ACCESS la API queda abierta a cualquiera; sin un
+# límite, un script en bucle podría monopolizar las conexiones a PostgreSQL.
+api_limiter = RateLimiter(
+    limit=max(1, settings.API_RATE_LIMIT),
+    window_seconds=60.0,
+    message="Too many requests.",
+)
+
+
+def enforce_api_rate_limit(request: Request) -> str:
+    """Dependencia de los endpoints de lectura: 429 con ``Retry-After`` al pasarse."""
+    return api_limiter.enforce(request)
+
 
 def reset_login_limiter() -> None:
     """Limpia todos los contadores. Usado por los tests para evitar contaminación cruzada."""
     login_limiter.reset()
+    api_limiter.reset()

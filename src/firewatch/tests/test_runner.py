@@ -167,6 +167,45 @@ def test_backfill_reports_a_failed_day(monkeypatch):
     assert runner.cmd_backfill(args) == 1
 
 
+def test_enrich_detections_enriches_good_days_and_still_reports_a_failed_one(monkeypatch):
+    """One failed day must not hide behind the rows the other days filled."""
+    import psycopg2
+
+    from firewatch import runner
+
+    class FlakyClient:
+        def __init__(self, source=None):
+            self.source = source
+
+        def fetch_by_bbox(self, bbox, date=None):
+            if date == "2026-12-02":
+                raise RuntimeError("FIRMS unavailable")
+            return [{"acq_date": date, "latitude": 28.1, "longitude": -15.4, "frp": "2"}]
+
+    class Conn:
+        closed = False
+
+        def close(self):
+            Conn.closed = True
+
+    enriched_days = []
+    monkeypatch.setattr(runner, "FirmsClient", FlakyClient)
+    monkeypatch.setattr(psycopg2, "connect", lambda *a, **k: Conn())
+    monkeypatch.setattr(
+        runner, "enrich_detections",
+        lambda conn, records: enriched_days.append(records[0]["acq_date"]) or 1,
+    )
+
+    args = runner.build_parser().parse_args(
+        ["enrich-detections", "--regions", "canarias",
+         "--start-date", "2026-12-01", "--end-date", "2026-12-03"]
+    )
+
+    assert runner.cmd_enrich_detections(args) == 1
+    assert enriched_days == ["2026-12-01", "2026-12-03"]
+    assert Conn.closed
+
+
 def test_geocode_backfill_leaves_failed_rows_null_and_returns_error(monkeypatch):
     """A Nominatim failure must not be persisted as "tried, no locality"."""
     import sys

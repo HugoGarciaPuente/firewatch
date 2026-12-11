@@ -5,6 +5,11 @@
 # La aplicación se ejecuta en contenedores y se comunica con la infraestructura a través
 # de la red puente interna por nombre de servicio (firewatch-kafka:29092, postgres:5432),
 # nunca a través de los puertos publicados en el host.
+#
+# Producción: `docker compose --profile production up -d` añade
+#   caddy   HTTPS automático (Let's Encrypt) delante de la API, puertos 80/443
+#   backup  pg_dump diario a ./backups con retención
+# Ver deploy/ y la sección "Despliegue" del README.
 
 x-app-env: &app-env
   env_file:
@@ -93,7 +98,9 @@ services:
     volumes:
       # Los logs rotativos de la aplicación se guardan en este volumen compartido.
       - app_logs:/app/logs
-    networks: [firewatch]
+    # "edge" solo la comparte con Caddy, que tiene IP fija: es la única que
+    # uvicorn acepta como proxy (FORWARDED_ALLOW_IPS).
+    networks: [firewatch, edge]
 
   # ---------------------------------------------------------------------
   # Tier 2 - processing: Kafka -> scoring de riesgo -> PostGIS.
@@ -169,10 +176,65 @@ services:
       - app_logs:/app/logs
     networks: [firewatch]
 
+  # ---------------------------------------------------------------------
+  # Producción (perfil "production"): HTTPS y copias de seguridad.
+  # ---------------------------------------------------------------------
+  caddy:
+    image: caddy:2-alpine
+    container_name: firewatch-caddy
+    profiles: [production]
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificados y cuentas ACME: perderlos obliga a pedirlos otra vez y
+      # Let's Encrypt limita las emisiones por dominio.
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      edge:
+        ipv4_address: 172.31.250.10
+
+  backup:
+    image: postgis/postgis:16-3.4
+    container_name: firewatch-backup
+    profiles: [production]
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/deploy/backup.sh"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB:-firewatch}
+      PGUSER: ${POSTGRES_USER:-firewatch}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./deploy/backup.sh:/deploy/backup.sh:ro
+      - ./backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [firewatch]
+
 volumes:
   pg_data:
   app_logs:
+  caddy_data:
+  caddy_config:
 
 networks:
   firewatch:
     driver: bridge
+  edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24

@@ -14,6 +14,7 @@ necesidad de levantar la API HTTP:
     forecast  : predecir el siguiente día UTC para las 52 provincias (o bucle)
     purge-out-of-scope : borrar focos guardados fuera de FIREWATCH_COUNTRY_CODES
     normalize-provinces: unificar los nombres de provincia guardados con el catálogo INE
+    enrich-detections  : completar hora, FRP, confianza y satélite de focos ya guardados
 
 Uso:
     python -m firewatch.runner ingest  [--bbox S,W,N,E] [--date AAAA-MM-DD] [--dry-run]
@@ -27,6 +28,7 @@ Uso:
     python -m firewatch.runner forecast [--date AAAA-MM-DD] [--model RUTA] [--loop] [--dry-run]
     python -m firewatch.runner purge-out-of-scope [--dry-run]
     python -m firewatch.runner normalize-provinces [--dry-run]
+    python -m firewatch.runner enrich-detections --start-date D --end-date D [--source S]
 
 Flujo E2E típico (en dos terminales):
     terminal 1:  python -m firewatch.runner process
@@ -51,6 +53,7 @@ from firewatch.services.processing import (
     _ensure_table,
     consume_and_process,
     create_consumer,
+    enrich_detections,
     normalize_stored_provinces,
     purge_out_of_scope,
 )
@@ -1159,6 +1162,51 @@ def cmd_normalize_provinces(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_enrich_detections(args: argparse.Namespace) -> int:
+    """
+    Vuelve a pedir a FIRMS los días indicados y rellena los campos de detección
+    (hora, FRP, confianza, día/noche, satélite) de los focos ya guardados.
+
+    No publica en Kafka ni recalcula nada: una petición por región y día, y un
+    UPDATE por foco. El producto (``--source``) debe ser el que generó las filas:
+    otro satélite tiene otros centros de píxel y no coincidirá con ninguna.
+    """
+    import psycopg2
+
+    regions = resolve_regions(args.bbox, args.regions)
+    end = date.fromisoformat(args.end_date) if args.end_date else datetime.now(timezone.utc).date()
+    start = date.fromisoformat(args.start_date) if args.start_date else end
+    if start > end:
+        logger.error("start-date (%s) is after end-date (%s)", start, end)
+        return 1
+
+    client = FirmsClient(source=args.source)
+    conn = psycopg2.connect(settings.POSTGRES_DSN)
+    updated = 0
+    failed = 0
+    try:
+        for offset in range((end - start).days + 1):
+            day = (start + timedelta(days=offset)).isoformat()
+            for label, bbox in regions:
+                try:
+                    records = client.fetch_by_bbox(bbox, date=day)
+                except Exception as exc:
+                    failed += 1
+                    logger.warning("FIRMS fetch failed for %s/%s: %s", label, day, exc)
+                    continue
+                if records:
+                    updated += enrich_detections(conn, records)
+            logger.info("%s: %d row(s) enriched so far", day, updated)
+    finally:
+        conn.close()
+
+    logger.info("Detections enriched: %d row(s) from %s.", updated, client.source)
+    if failed:
+        logger.error("%d region/day fetch(es) failed; re-run those dates.", failed)
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="firewatch",
@@ -1465,6 +1513,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Contar las filas afectadas sin modificarlas",
     )
     p_normalize.set_defaults(func=cmd_normalize_provinces)
+
+    p_enrich = sub.add_parser(
+        "enrich-detections",
+        help="Completar hora, FRP, confianza y satélite de focos ya guardados (sin Kafka)",
+    )
+    p_enrich.add_argument("--start-date", help="Primer día AAAA-MM-DD (por defecto: hoy UTC)")
+    p_enrich.add_argument("--end-date", help="Último día AAAA-MM-DD (por defecto: hoy UTC)")
+    p_enrich.add_argument(
+        "--source",
+        default=None,
+        help="Producto FIRMS que generó esas filas (por defecto: NASA_FIRMS_SOURCE)",
+    )
+    p_enrich.add_argument("--bbox", default=None, help="Caja 'sur,oeste,norte,este'")
+    p_enrich.add_argument("--regions", default=None, help="Regiones separadas por comas")
+    p_enrich.set_defaults(func=cmd_enrich_detections)
 
     return parser
 

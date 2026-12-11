@@ -91,6 +91,14 @@ def _ensure_table(conn) -> None:
             -- de Nominatim varía por país (un municipio español es `city` o `town`),
             -- y porque NULL aquí es significativo: indica que está pendiente de `geocode-backfill`.
             ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS locality JSONB;
+            -- Detalle de la detección que FIRMS ya enviaba y no se guardaba: hora
+            -- del sobrevuelo (HHMM UTC), potencia radiativa, confianza, día/noche y
+            -- satélite. Son NULL en filas antiguas hasta `runner enrich-detections`.
+            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS acq_time SMALLINT;
+            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS frp DOUBLE PRECISION;
+            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS confidence VARCHAR(10);
+            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS daynight CHAR(1);
+            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS satellite VARCHAR(16);
             -- FIRMS reporta ángulos scan/track fraccionarios; INTEGER los truncaba a 0.
             ALTER TABLE fire_events
                 ALTER COLUMN scan TYPE DOUBLE PRECISION USING scan::DOUBLE PRECISION;
@@ -104,6 +112,9 @@ def _ensure_table(conn) -> None:
                 ON fire_events USING GIST (geom);
             CREATE INDEX IF NOT EXISTS fire_events_risk_level_idx
                 ON fire_events (risk_level);
+            -- Filtro y agrupación de /stats por provincia.
+            CREATE INDEX IF NOT EXISTS fire_events_province_idx
+                ON fire_events ((locality->>'province'));
             """
         )
     conn.commit()
@@ -274,6 +285,98 @@ def record_to_row(record: Dict) -> tuple:
     return (acq_date, latitude, longitude, brightness, scan, track, acq_date)
 
 
+# FIRMS escribe la confianza de VIIRS como n/l/h y la de MODIS como 0-100.
+_CONFIDENCE_CODES = {"l": "low", "n": "nominal", "h": "high"}
+
+
+def _parse_acq_time(raw) -> Optional[int]:
+    """``acq_time`` de FIRMS como entero HHMM, o None si no es una hora válida.
+
+    FIRMS no rellena con ceros: "211" son las 02:11, no las 21:10.
+    """
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    hours, minutes = divmod(value, 100)
+    if 0 <= hours <= 23 and 0 <= minutes <= 59:
+        return value
+    return None
+
+
+def _parse_confidence(raw) -> Optional[str]:
+    """Normaliza la confianza a low/nominal/high (umbrales MODIS 30/80)."""
+    if raw is None or raw == "":
+        return None
+    text = str(raw).strip().lower()
+    if text in ("low", "nominal", "high"):
+        return text
+    if text in _CONFIDENCE_CODES:
+        return _CONFIDENCE_CODES[text]
+    try:
+        percent = float(text)
+    except ValueError:
+        return None
+    if percent < 30:
+        return "low"
+    return "nominal" if percent < 80 else "high"
+
+
+def detection_details(record: Dict) -> tuple:
+    """(acq_time, frp, confidence, daynight, satellite) de un registro FIRMS.
+
+    Todos opcionales: un campo ausente o malformado se guarda como NULL, nunca
+    descarta el foco.
+    """
+    frp_raw = _first_present(record, "frp")
+    try:
+        frp = float(frp_raw) if frp_raw is not None else None
+    except (TypeError, ValueError):
+        frp = None
+    daynight_raw = str(_first_present(record, "daynight") or "").strip().upper()[:1]
+    daynight = daynight_raw if daynight_raw in ("D", "N") else None
+    satellite = _first_present(record, "satellite")
+    return (
+        _parse_acq_time(_first_present(record, "acq_time")),
+        frp,
+        _parse_confidence(_first_present(record, "confidence")),
+        daynight,
+        str(satellite).strip()[:16] if satellite is not None else None,
+    )
+
+
+def stored_locality(conn, record: Dict) -> Optional[Dict]:
+    """Localidad ya guardada para este punto, o None.
+
+    FIRMS reemite los últimos días en cada refresco. Sin esta consulta, cada
+    reinicio del procesador volvía a pedir a Nominatim (1 req/s) cientos de
+    puntos que ya estaban resueltos. ``{}`` (sin topónimo) también cuenta como
+    resuelto. Cualquier error devuelve None y se geocodifica como siempre.
+    """
+    try:
+        row = record_to_row(record)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT locality FROM fire_events
+                WHERE acq_date = %s AND latitude = %s AND longitude = %s
+                  AND locality IS NOT NULL
+                """,
+                (row[0], row[1], row[2]),
+            )
+            found = cur.fetchone()
+    except Exception:
+        with contextlib.suppress(Exception):
+            conn.rollback()
+        return None
+    if not found:
+        return None
+    value = found[0]
+    if isinstance(value, str):
+        value = json.loads(value)
+    return value if isinstance(value, dict) else None
+
+
 def upsert_record(
     conn,
     record: Dict,
@@ -311,14 +414,20 @@ def upsert_record(
             """
             INSERT INTO fire_events
                 (acq_date, latitude, longitude, brightness, scan, track,
-                 acquisition_date, risk_level, risk_score, risk_factors, geom, locality)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                 acquisition_date, acq_time, frp, confidence, daynight, satellite,
+                 risk_level, risk_score, risk_factors, geom, locality)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     ST_SetSRID(ST_MakePoint(%s, %s), 4326), %s::jsonb)
             ON CONFLICT (acq_date, latitude, longitude) DO UPDATE SET
                 brightness       = EXCLUDED.brightness,
                 scan             = EXCLUDED.scan,
                 track            = EXCLUDED.track,
                 acquisition_date = EXCLUDED.acquisition_date,
+                acq_time         = COALESCE(EXCLUDED.acq_time, fire_events.acq_time),
+                frp              = COALESCE(EXCLUDED.frp, fire_events.frp),
+                confidence       = COALESCE(EXCLUDED.confidence, fire_events.confidence),
+                daynight         = COALESCE(EXCLUDED.daynight, fire_events.daynight),
+                satellite        = COALESCE(EXCLUDED.satellite, fire_events.satellite),
                 risk_level       = EXCLUDED.risk_level,
                 risk_score       = EXCLUDED.risk_score,
                 risk_factors     = EXCLUDED.risk_factors,
@@ -326,7 +435,16 @@ def upsert_record(
                 locality         = COALESCE(EXCLUDED.locality, fire_events.locality),
                 updated_at       = CURRENT_TIMESTAMP
             """,
-            (*row, risk_level, risk_score, risk_factors_json, row[2], row[1], locality_json),
+            (
+                *row,
+                *detection_details(record),
+                risk_level,
+                risk_score,
+                risk_factors_json,
+                row[2],
+                row[1],
+                locality_json,
+            ),
         )
     conn.commit()
     logger.info("Upserted FIRMS record (%s, %s) risk=%s (%.2f)", row[1], row[2], risk_level, risk_score)
@@ -362,6 +480,44 @@ def purge_out_of_scope(conn, dry_run: bool = False) -> int:
         removed = len(cur.fetchall())
     conn.commit()
     return removed
+
+
+def enrich_detections(conn, records) -> int:
+    """
+    Completa hora, FRP, confianza, día/noche y satélite de focos ya guardados.
+
+    Solo actualiza filas existentes (misma clave natural) y solo los campos que
+    están a NULL: no crea focos, no recalcula el riesgo y no llama a Open-Meteo
+    ni a Nominatim. Es la forma barata de rellenar el histórico guardado antes
+    de que el procesador conservara esos campos. Devuelve las filas tocadas.
+    """
+    updated = 0
+    with conn.cursor() as cur:
+        for record in records:
+            try:
+                row = record_to_row(record)
+            except InvalidRecord:
+                continue
+            details = detection_details(record)
+            if all(value is None for value in details):
+                continue
+            cur.execute(
+                """
+                UPDATE fire_events SET
+                    acq_time   = COALESCE(acq_time, %s),
+                    frp        = COALESCE(frp, %s),
+                    confidence = COALESCE(confidence, %s),
+                    daynight   = COALESCE(daynight, %s),
+                    satellite  = COALESCE(satellite, %s)
+                WHERE acq_date = %s AND latitude = %s AND longitude = %s
+                  AND (acq_time IS NULL OR frp IS NULL OR confidence IS NULL
+                       OR daynight IS NULL OR satellite IS NULL)
+                """,
+                (*details, row[0], row[1], row[2]),
+            )
+            updated += max(cur.rowcount or 0, 0)
+    conn.commit()
+    return updated
 
 
 def normalize_stored_provinces(conn, dry_run: bool = False) -> int:
@@ -503,7 +659,9 @@ def consume_and_process(
                                 acq_time=record.get("acq_time"),
                             )
                         if geocode_client is not None:
-                            location = geocode_client.get_location(lat, lon)
+                            location = stored_locality(conn, record)
+                            if location is None:
+                                location = geocode_client.get_location(lat, lon)
                     except Exception as exc:
                         logger.debug("Enrichment lookup failed: %s", exc)
 

@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import uuid
-from datetime import date
-from typing import Annotated, Any, Dict, List, Optional
+from datetime import date, datetime, timezone
+from typing import Annotated, Any, Dict, Iterator, List, Optional
 
 import psycopg2
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Cookie,
     Depends,
     HTTPException,
     Query,
     Response,
     status,
 )
+from fastapi.responses import StreamingResponse
 from psycopg2.extras import RealDictCursor
 
 from firewatch.api import db
-from firewatch.api.auth import require_session, require_session_or_api_key
+from firewatch.api.auth import require_reader, require_session_or_api_key, verify_session
+from firewatch.api.ratelimit import enforce_api_rate_limit
 from firewatch.api.schemas import (
     AppMeta,
     DaySummary,
@@ -31,6 +36,7 @@ from firewatch.api.schemas import (
     LocalityStats,
     MapTiles,
     ProvinceOption,
+    ServiceStatus,
 )
 from firewatch.clients.firms import FirmsClient
 from firewatch.config import resolve_regions, settings
@@ -45,13 +51,12 @@ __all__ = ["router", "automation_router", "meta_router", "psycopg2"]
 
 RISK_LEVELS = ("low", "moderate", "high", "extreme")
 
-router = APIRouter(
-    prefix="/fire",
-    tags=["fire"],
-    # Cada endpoint de fire requiere una sesión de navegador. La clave de API compartida
-    # nunca entra al navegador; solo se intercambia por una cookie en POST /auth/login.
-    dependencies=[Depends(require_session)],
-)
+# Lectura: sesión de navegador o, con PUBLIC_ACCESS, acceso libre. La clave de
+# API compartida nunca entra al navegador; solo se intercambia por una cookie en
+# POST /auth/login. El límite por cliente va primero: un 429 no toca la base.
+READER_GUARDS = [Depends(enforce_api_rate_limit), Depends(require_reader)]
+
+router = APIRouter(prefix="/fire", tags=["fire"], dependencies=READER_GUARDS)
 
 # Automatización: acepta sesión o X-API-Key. Mismo prefijo, distinta guarda.
 automation_router = APIRouter(
@@ -60,12 +65,12 @@ automation_router = APIRouter(
     dependencies=[Depends(require_session_or_api_key)],
 )
 
-meta_router = APIRouter(tags=["meta"], dependencies=[Depends(require_session)])
+meta_router = APIRouter(tags=["meta"], dependencies=READER_GUARDS)
 
 
 @meta_router.get("/meta")
-def app_meta() -> AppMeta:
-    """Versión y configuración del mapa base que el frontend necesita al arrancar."""
+def app_meta(firewatch_session: Annotated[Optional[str], Cookie()] = None) -> AppMeta:
+    """Versión, modo de acceso y mapa base: lo que el frontend necesita al arrancar."""
     return AppMeta(
         name="FireWatch",
         version=settings.APP_VERSION,
@@ -75,6 +80,75 @@ def app_meta() -> AppMeta:
             attribution=settings.MAP_TILE_ATTRIBUTION,
             max_zoom=settings.MAP_MAX_ZOOM,
         ),
+        public=settings.PUBLIC_ACCESS,
+        authenticated=verify_session(firewatch_session),
+        contact_email=settings.CONTACT_EMAIL or None,
+    )
+
+
+# El procesador escribe en cuanto llega un lote; FIRMS NRT publica cada pocas
+# horas y el refresco corre cada 30 min. Más de 6 h sin escrituras indica que
+# `refresh` o `processor` no están trabajando.
+INGEST_STALE_HOURS = 6.0
+
+
+@meta_router.get("/status")
+def service_status() -> ServiceStatus:
+    """
+    Estado de los datos: último día con focos, última escritura, pronóstico vigente
+    y focos pendientes de geocodificar. ``status`` es ``degraded`` si algo está
+    parado; la página /sources lo muestra y una sonda externa puede vigilarlo.
+    """
+    now = datetime.now(timezone.utc)
+    with db.connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT MAX(acq_date), MAX(updated_at), COUNT(*),
+                   COUNT(*) FILTER (WHERE locality IS NULL)
+            FROM fire_events
+            """
+        )
+        last_date, last_write, total, pending = cur.fetchone()
+        forecast_date = forecast_generated = None
+        cur.execute("SELECT to_regclass('fire_predictions') IS NOT NULL")
+        if cur.fetchone()[0]:
+            cur.execute(
+                "SELECT target_date, generated_at FROM fire_predictions "
+                "ORDER BY target_date DESC, generated_at DESC LIMIT 1"
+            )
+            row = cur.fetchone()
+            if row:
+                forecast_date, forecast_generated = row
+
+    issues: list[str] = []
+    lag_hours = None
+    if last_write is not None:
+        # updated_at es TIMESTAMP sin zona escrito por CURRENT_TIMESTAMP en UTC.
+        if last_write.tzinfo is None:
+            last_write = last_write.replace(tzinfo=timezone.utc)
+        lag_hours = round((now - last_write).total_seconds() / 3600, 1)
+        if lag_hours > INGEST_STALE_HOURS:
+            issues.append(f"No llegan focos nuevos desde hace {lag_hours:.0f} h")
+    else:
+        issues.append("La base de datos no tiene focos")
+    if forecast_generated is not None and forecast_generated.tzinfo is None:
+        forecast_generated = forecast_generated.replace(tzinfo=timezone.utc)
+    if forecast_date is None:
+        issues.append("Todavía no hay pronóstico")
+    elif forecast_date < now.date():
+        issues.append("El pronóstico está desactualizado")
+
+    return ServiceStatus(
+        status="degraded" if issues else "ok",
+        checked_at=now,
+        last_detection_date=last_date,
+        last_ingest_at=last_write,
+        ingest_lag_hours=lag_hours,
+        events_total=total,
+        pending_geocoding=pending,
+        forecast_target_date=forecast_date,
+        forecast_generated_at=forecast_generated,
+        issues=issues,
     )
 
 
@@ -108,34 +182,14 @@ def _parse_iso_date(value: Optional[str], field: str) -> Optional[str]:
         ) from exc
 
 
-@router.get("/events")
-def list_fire_events(
-    response: Response,
-    bbox: Annotated[
-        Optional[str], Query(description="Caja delimitadora 'sur,oeste,norte,este'")
-    ] = None,
-    risk_level: Annotated[
-        Optional[str],
-        Query(description="Filtrar por nivel de riesgo: low, moderate, high, extreme"),
-    ] = None,
-    min_risk_score: Annotated[
-        Optional[float],
-        Query(ge=0.0, le=1.0, description="Puntuación mínima de riesgo (0.0 a 1.0)"),
-    ] = None,
-    date: Annotated[
-        Optional[str], Query(description="Fecha de adquisición exacta AAAA-MM-DD")
-    ] = None,
-    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
-) -> List[FireEvent]:
-    """
-    Lista eventos de fuego almacenados en PostgreSQL/PostGIS, opcionalmente
-    filtrados por caja delimitadora, nivel de riesgo, score mínimo y fecha concreta.
-
-    La cabecera ``X-Total-Count`` lleva el número de focos que cumplen el filtro
-    antes de aplicar ``limit``: sin ella, un día con más focos que el límite se
-    mostraba recortado sin que el dashboard pudiera saberlo.
-    """
-    day = _parse_iso_date(date, "date")
+def _event_filters(
+    bbox: Optional[str],
+    risk_level: Optional[str],
+    min_risk_score: Optional[float],
+    day: Optional[str],
+) -> tuple[str, list[Any]]:
+    """WHERE y parámetros comunes a /events y /events.csv, ya validados."""
+    day = _parse_iso_date(day, "date")
     level = None
     if risk_level:
         level = risk_level.strip().lower()
@@ -147,33 +201,76 @@ def list_fire_events(
     envelope = _parse_bbox(bbox) if bbox else None
 
     conditions = ["1=1"]
-    sql_params: List[Any] = []
+    params: List[Any] = []
     if envelope:
         south, west, north, east = envelope
         conditions.append("geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)")
-        sql_params.extend([west, south, east, north])
+        params.extend([west, south, east, north])
     if level:
         conditions.append("LOWER(risk_level) = %s")
-        sql_params.append(level)
+        params.append(level)
     if min_risk_score is not None:
         conditions.append("risk_score >= %s")
-        sql_params.append(min_risk_score)
+        params.append(min_risk_score)
     if day:
         conditions.append("acq_date = %s")
-        sql_params.append(day)
+        params.append(day)
+    return " AND ".join(conditions), params
+
+
+def _format_acq_time(value: Optional[int]) -> Optional[str]:
+    """HHMM entero (211) -> "02:11"."""
+    if value is None:
+        return None
+    hours, minutes = divmod(int(value), 100)
+    return f"{hours:02d}:{minutes:02d}"
+
+
+EVENT_COLUMNS = """
+    acq_date, latitude, longitude, brightness, scan, track, acquisition_date,
+    acq_time, frp, confidence, daynight, satellite, updated_at,
+    risk_level, risk_score, risk_factors, locality
+"""
+EVENT_ORDER = "acq_date DESC, risk_score DESC, latitude, longitude"
+
+
+BboxQuery = Annotated[Optional[str], Query(description="Caja delimitadora 'sur,oeste,norte,este'")]
+RiskQuery = Annotated[
+    Optional[str], Query(description="Filtrar por nivel de riesgo: low, moderate, high, extreme")
+]
+MinScoreQuery = Annotated[
+    Optional[float], Query(ge=0.0, le=1.0, description="Puntuación mínima de riesgo (0.0 a 1.0)")
+]
+DateQuery = Annotated[Optional[str], Query(description="Fecha de adquisición exacta AAAA-MM-DD")]
+
+
+@router.get("/events")
+def list_fire_events(
+    response: Response,
+    bbox: BboxQuery = None,
+    risk_level: RiskQuery = None,
+    min_risk_score: MinScoreQuery = None,
+    date: DateQuery = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+) -> List[FireEvent]:
+    """
+    Lista eventos de fuego almacenados en PostgreSQL/PostGIS, opcionalmente
+    filtrados por caja delimitadora, nivel de riesgo, score mínimo y fecha concreta.
+
+    La cabecera ``X-Total-Count`` lleva el número de focos que cumplen el filtro
+    antes de aplicar ``limit``: sin ella, un día con más focos que el límite se
+    mostraba recortado sin que el dashboard pudiera saberlo.
+    """
+    where_clause, sql_params = _event_filters(bbox, risk_level, min_risk_score, date)
     sql_params.append(limit)
-    where_clause = " AND ".join(conditions)
 
     with db.connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
             f"""
-            SELECT acq_date, latitude, longitude, brightness,
-                   scan, track, acquisition_date, updated_at,
-                   risk_level, risk_score, risk_factors, locality,
-                   COUNT(*) OVER () AS total_count
+            SELECT {EVENT_COLUMNS}, COUNT(*) OVER () AS total_count
             FROM fire_events
             WHERE {where_clause}
-            ORDER BY acq_date DESC, risk_score DESC, latitude, longitude
+            ORDER BY {EVENT_ORDER}
             LIMIT %s
             """,
             tuple(sql_params),
@@ -181,10 +278,119 @@ def list_fire_events(
         rows = [dict(row) for row in cur.fetchall()]
 
     total = rows[0].pop("total_count") if rows else 0
-    for row in rows[1:]:
+    for row in rows:
         row.pop("total_count", None)
+        row["acq_time"] = _format_acq_time(row.get("acq_time"))
     response.headers["X-Total-Count"] = str(total)
     return [FireEvent(**row) for row in rows]
+
+
+# Una descarga razonable: un año entero de focos en España son ~50k filas.
+CSV_MAX_ROWS = 100_000
+CSV_HEADER = [
+    "fecha_utc", "hora_utc", "latitud", "longitud", "municipio", "provincia",
+    "nivel_riesgo", "score", "brillo_k", "frp_mw", "confianza", "dia_noche", "satelite",
+]
+
+
+# El CSV es para abrirlo en una hoja de cálculo: cabeceras y valores en español.
+# La API JSON mantiene los códigos (``moderate``, ``nominal``, ``D``, ``N20``).
+CSV_RISK_LABELS = {"low": "bajo", "moderate": "moderado", "high": "alto", "extreme": "extremo"}
+CSV_CONFIDENCE_LABELS = {"low": "baja", "nominal": "normal", "high": "alta"}
+CSV_DAYNIGHT_LABELS = {"D": "día", "N": "noche"}
+CSV_SATELLITE_LABELS = {
+    "N": "Suomi NPP",
+    "N20": "NOAA-20",
+    "N21": "NOAA-21",
+    "1": "NOAA-20",
+    "2": "NOAA-21",
+    "T": "Terra",
+    "A": "Aqua",
+    "Terra": "Terra",
+    "Aqua": "Aqua",
+}
+
+
+def _csv_label(labels: dict[str, str], value: str | None) -> str:
+    """Etiqueta en español; un código desconocido se exporta tal cual."""
+    if not value:
+        return ""
+    return labels.get(value, value)
+
+
+def _csv_cell(value: Any) -> Any:
+    """Neutraliza fórmulas: una celda que empieza por = + - @ la ejecutaría Excel."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+@router.get("/events.csv", response_class=StreamingResponse)
+def export_fire_events(
+    bbox: BboxQuery = None,
+    risk_level: RiskQuery = None,
+    min_risk_score: MinScoreQuery = None,
+    date: DateQuery = None,
+) -> StreamingResponse:
+    """
+    Los mismos focos que ``/events``, en CSV (UTF-8 con BOM para Excel) y sin el
+    límite de 1000 de la vista: hasta ``CSV_MAX_ROWS`` filas, las de mayor score.
+    """
+    where_clause, sql_params = _event_filters(bbox, risk_level, min_risk_score, date)
+    sql_params.append(CSV_MAX_ROWS)
+
+    with db.connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT acq_date, acq_time, latitude, longitude,
+                   locality->>'locality', locality->>'province',
+                   risk_level, risk_score, brightness, frp, confidence, daynight, satellite
+            FROM fire_events
+            WHERE {where_clause}
+            ORDER BY {EVENT_ORDER}
+            LIMIT %s
+            """,
+            tuple(sql_params),
+        )
+        rows = cur.fetchall()
+
+    def generate() -> Iterator[str]:
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        buffer.write("\ufeff")
+        writer.writerow(CSV_HEADER)
+        for row in rows:
+            (acq_date, acq_time, lat, lon, place, province, level, score,
+             brightness, frp, confidence, daynight, satellite) = row
+            writer.writerow(
+                [
+                    acq_date.isoformat(),
+                    _format_acq_time(acq_time) or "",
+                    f"{lat:.5f}",
+                    f"{lon:.5f}",
+                    _csv_cell(place or ""),
+                    _csv_cell(province or ""),
+                    _csv_label(CSV_RISK_LABELS, level),
+                    "" if score is None else f"{score:.4f}",
+                    "" if brightness is None else f"{brightness:.2f}",
+                    "" if frp is None else f"{frp:.2f}",
+                    _csv_label(CSV_CONFIDENCE_LABELS, confidence),
+                    _csv_label(CSV_DAYNIGHT_LABELS, daynight),
+                    _csv_cell(_csv_label(CSV_SATELLITE_LABELS, satellite)),
+                ]
+            )
+            if buffer.tell() > 64_000:
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate()
+        yield buffer.getvalue()
+
+    suffix = _parse_iso_date(date, "date") or "todos"
+    return StreamingResponse(
+        generate(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="firewatch-focos-{suffix}.csv"'},
+    )
 
 
 @router.get("/dates")

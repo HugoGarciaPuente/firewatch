@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#141c21">
+  <meta name="robots" content="noindex">
+  <title>Página no encontrada · FireWatch</title>
+  <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
+  <!-- Autocontenida: se sirve sin sesión, así que no puede cargar /static. -->
+  <style>
+    @font-face {
+      font-family: 'Barlow Condensed';
+      font-weight: 700;
+      font-display: swap;
+      src: url('/public/fonts/barlow-condensed-latin-700-normal.woff2') format('woff2');
+    }
+    @font-face {
+      font-family: 'IBM Plex Sans';
+      font-weight: 400;
+      font-display: swap;
+      src: url('/public/fonts/ibm-plex-sans-latin-400-normal.woff2') format('woff2');
+    }
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: #141c21;
+      color: #e4eaec;
+      font: 15px/1.5 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    }
+    main { max-width: 440px; }
+    .code {
+      margin: 0;
+      color: #6c7f88;
+      font: 700 15px/1 'Barlow Condensed', 'Arial Narrow', sans-serif;
+      letter-spacing: 0.04em;
+    }
+    h1 {
+      margin: 10px 0 12px;
+      font: 700 40px/1.05 'Barlow Condensed', 'Arial Narrow', sans-serif;
+      text-wrap: balance;
+    }
+    p { margin: 0 0 24px; color: #94a6ae; }
+    a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 40px;
+      padding: 0 16px;
+      border-radius: 8px;
+      background: #6fc3d6;
+      color: #0d2a31;
+      font-weight: 500;
+      text-decoration: none;
+    }
+    a:hover { background: #9bd9e6; }
+    a:focus-visible { outline: 2px solid #9bd9e6; outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="code">Error 404</p>
+    <h1>Esta página no existe</h1>
+    <p>Puede que el enlace esté mal escrito o que la página se haya movido. Los focos, las estadísticas y el pronóstico siguen en el mapa.</p>
+    <a href="/dashboard">Ir al mapa de focos</a>
+  </main>
+</body>
+</html>

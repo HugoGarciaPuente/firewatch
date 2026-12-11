@@ -1,36 +1,35 @@
 /**
  * Mapa de focos de FireWatch.
  *
- * Un día a la vez: el calendario elige el día, el carril muestra su firma de
- * riesgo y la lista de focos, y el mapa los dibuja. El estado (día, nivel,
- * score mínimo) vive en la URL, así que un enlace copiado abre la misma vista.
+ * Un día a la vez: el calendario (o las flechas, o ← y →) elige el día, el
+ * carril muestra su firma de riesgo y la lista de focos, y el mapa los dibuja.
+ * El estado vive en la URL (?date=&risk=&focus=lat,lon), así que un enlace
+ * copiado abre la misma vista y, si lleva ``focus``, el mismo foco.
  *
- * Capas:
- *   - Focos: puntos por nivel de riesgo, agrupados con markercluster.
- *   - Densidad: leaflet.heat ponderado por el score (desactivada por defecto).
+ * Los focos se agrupan con markercluster; el borde de cada grupo toma el
+ * riesgo más alto que contiene. No hay capa de "densidad": FIRMS da centros de
+ * píxel, y un mapa de calor sobre puntos aislados sugiere un área afectada que
+ * nadie ha medido.
  */
 
 const EVENT_LIMIT = 1000;
-const LAYER_PREFS_KEY = 'firewatch.layers';
+const FOCUS_PRECISION = 5;
 
 class FireWatchApp {
   constructor() {
     this.map = null;
     this.clusterLayer = null;
-    this.heatLayer = null;
     this.events = [];
     this.totalEvents = 0;
     this.selectedEvent = null;
     this.selectedDate = null;
+    this.pendingFocus = null;
     this.history = [];
     this.calYear = new Date().getUTCFullYear();
     this.calMonth = new Date().getUTCMonth();
     this.eventsRequest = 0;
-    this.layers = this.readLayerPrefs();
 
     this.riskSelect = document.getElementById('filter-risk');
-    this.scoreSlider = document.getElementById('filter-score');
-    this.scoreOutput = document.getElementById('score-val');
 
     this.readUrlState();
     this.initMap();
@@ -39,7 +38,7 @@ class FireWatchApp {
   }
 
   // ------------------------------------------------------------------
-  // Estado en la URL y preferencias
+  // Estado en la URL
   // ------------------------------------------------------------------
 
   readUrlState() {
@@ -48,36 +47,34 @@ class FireWatchApp {
     if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) this.selectedDate = date;
     const risk = params.get('risk');
     if (risk && FW.RISK[risk]) this.riskSelect.value = risk;
-    const min = Number(params.get('min'));
-    if (Number.isFinite(min) && min > 0 && min <= 1) this.scoreSlider.value = String(min);
-    this.scoreOutput.textContent = FW.score(this.scoreSlider.value);
+    const focus = (params.get('focus') || '').split(',').map(Number);
+    if (focus.length === 2 && focus.every(Number.isFinite)) this.pendingFocus = focus;
   }
 
   writeUrlState() {
     const params = new URLSearchParams();
     if (this.selectedDate) params.set('date', this.selectedDate);
     if (this.riskSelect.value) params.set('risk', this.riskSelect.value);
-    const min = Number(this.scoreSlider.value);
-    if (min > 0) params.set('min', String(min));
+    if (this.selectedEvent) params.set('focus', this.focusKey(this.selectedEvent));
     const query = params.toString();
     history.replaceState(null, '', query ? `?${query}` : location.pathname);
+    this.updateCsvLink();
   }
 
-  readLayerPrefs() {
-    try {
-      const saved = JSON.parse(localStorage.getItem(LAYER_PREFS_KEY) || '{}');
-      return { points: saved.points !== false, heat: saved.heat === true };
-    } catch {
-      return { points: true, heat: false };
-    }
+  focusKey(evt) {
+    return `${evt.latitude.toFixed(FOCUS_PRECISION)},${evt.longitude.toFixed(FOCUS_PRECISION)}`;
   }
 
-  saveLayerPrefs() {
-    try {
-      localStorage.setItem(LAYER_PREFS_KEY, JSON.stringify(this.layers));
-    } catch {
-      /* almacenamiento no disponible: la preferencia dura la sesión */
-    }
+  updateCsvLink() {
+    const params = new URLSearchParams();
+    if (this.selectedDate) params.set('date', this.selectedDate);
+    if (this.riskSelect.value) params.set('risk_level', this.riskSelect.value);
+    const link = document.getElementById('btn-csv');
+    link.href = `/api/v1/fire/events.csv?${params}`;
+    link.setAttribute(
+      'aria-label',
+      `Descargar en CSV los focos del ${FW.formatDay(this.selectedDate, 'long')}`
+    );
   }
 
   // ------------------------------------------------------------------
@@ -97,9 +94,14 @@ class FireWatchApp {
       disableClusteringAtZoom: 11,
       spiderfyOnMaxZoom: true,
       chunkedLoading: true,
+      // Un día grande se monta por tandas; el foco de un enlace compartido se
+      // abre cuando ya están todos los marcadores. Al añadirse al mapa, el
+      // grupo avisa con 0 de 0: eso no es "cargado" y no debe gastar el foco.
+      chunkProgress: (done, total) => {
+        if (total > 0 && done >= total) this.applyPendingFocus();
+      },
       iconCreateFunction: (cluster) => this.clusterIcon(cluster),
-    });
-    if (this.layers.points) this.clusterLayer.addTo(this.map);
+    }).addTo(this.map);
 
     FW.bindRegionPresets(this.map, '.map-panel [data-bbox]');
   }
@@ -130,49 +132,41 @@ class FireWatchApp {
   }
 
   initEventListeners() {
-    this.riskSelect.addEventListener('change', () => this.onFiltersChanged());
-    this.scoreSlider.addEventListener('input', () => {
-      this.scoreOutput.textContent = FW.score(this.scoreSlider.value);
+    this.riskSelect.addEventListener('change', () => {
+      this.closeInspector({ silent: true });
+      this.writeUrlState();
+      this.loadEvents();
     });
-    this.scoreSlider.addEventListener('change', () => this.onFiltersChanged());
 
     document.getElementById('cal-prev-month').addEventListener('click', () => this.shiftMonth(-1));
     document.getElementById('cal-next-month').addEventListener('click', () => this.shiftMonth(1));
     document.getElementById('btn-day-last').addEventListener('click', () => {
       if (this.history.length) this.selectDay(this.history[0].date);
     });
+    document.getElementById('day-prev').addEventListener('click', () => this.stepDay(1));
+    document.getElementById('day-next').addEventListener('click', () => this.stepDay(-1));
 
     document.getElementById('btn-close-inspector').addEventListener('click', () => {
       this.closeInspector();
     });
 
-    const pointsToggle = document.getElementById('layer-points');
-    const heatToggle = document.getElementById('layer-heat');
-    pointsToggle.setAttribute('aria-pressed', String(this.layers.points));
-    heatToggle.setAttribute('aria-pressed', String(this.layers.heat));
-    pointsToggle.addEventListener('click', () => this.toggleLayer('points', pointsToggle));
-    heatToggle.addEventListener('click', () => this.toggleLayer('heat', heatToggle));
-
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && this.selectedEvent) this.closeInspector();
+      if (event.key === 'Escape' && this.selectedEvent) {
+        this.closeInspector();
+        return;
+      }
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const target = event.target;
+      const typing = target.closest?.('input, select, textarea, [contenteditable="true"], .leaflet-container');
+      if (typing) return;
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        this.stepDay(1);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        this.stepDay(-1);
+      }
     });
-  }
-
-  toggleLayer(name, button) {
-    this.layers[name] = !this.layers[name];
-    button.setAttribute('aria-pressed', String(this.layers[name]));
-    this.saveLayerPrefs();
-    if (name === 'points') {
-      if (this.layers.points) this.clusterLayer.addTo(this.map);
-      else this.map.removeLayer(this.clusterLayer);
-    } else {
-      this.updateHeatmap();
-    }
-  }
-
-  onFiltersChanged() {
-    this.writeUrlState();
-    this.loadEvents();
   }
 
   // ------------------------------------------------------------------
@@ -196,7 +190,7 @@ class FireWatchApp {
     if (!this.history.length) {
       this.selectedDate = null;
       document.getElementById('calendar-grid').innerHTML =
-        '<div class="placeholder" style="grid-column: 1 / -1">Aún no hay focos. El servicio <code>refresh</code> los descarga cada 30 minutos.</div>';
+        '<div class="placeholder" style="grid-column: 1 / -1">Todavía no hay focos. Los primeros llegan en menos de una hora desde que arranca el servicio.</div>';
       this.renderSignature(null);
       return;
     }
@@ -204,6 +198,7 @@ class FireWatchApp {
     // Un día de la URL que ya no existe (o ninguno) abre el último día con datos.
     if (!this.selectedDate || !this.history.some((d) => d.date === this.selectedDate)) {
       this.selectedDate = this.history[0].date;
+      this.pendingFocus = null;
     }
     this.writeUrlState();
     this.calYear = Number(this.selectedDate.slice(0, 4));
@@ -211,13 +206,31 @@ class FireWatchApp {
     this.renderCalendar();
   }
 
+  /** Índice del día seleccionado en ``history`` (0 = el más reciente). */
+  dayIndex() {
+    return this.history.findIndex((day) => day.date === this.selectedDate);
+  }
+
+  /** +1 = un día con datos más antiguo; -1 = uno más reciente. */
+  stepDay(direction) {
+    const index = this.dayIndex();
+    const next = this.history[index + direction];
+    if (index >= 0 && next) this.selectDay(next.date);
+  }
+
+  updateDayNav() {
+    const index = this.dayIndex();
+    document.getElementById('day-prev').disabled = index < 0 || index >= this.history.length - 1;
+    document.getElementById('day-next').disabled = index <= 0;
+  }
+
   selectDay(iso) {
     if (this.selectedDate === iso) return;
     this.selectedDate = iso;
     this.calYear = Number(iso.slice(0, 4));
     this.calMonth = Number(iso.slice(5, 7)) - 1;
+    this.closeInspector({ silent: true });
     this.writeUrlState();
-    this.closeInspector();
     this.renderCalendar();
     this.loadStats();
     this.loadEvents();
@@ -235,12 +248,10 @@ class FireWatchApp {
   }
 
   async loadEvents() {
+    if (!this.selectedDate) return;
     const requestId = ++this.eventsRequest;
-    const params = new URLSearchParams({ limit: String(EVENT_LIMIT) });
+    const params = new URLSearchParams({ limit: String(EVENT_LIMIT), date: this.selectedDate });
     if (this.riskSelect.value) params.set('risk_level', this.riskSelect.value);
-    const minScore = Number(this.scoreSlider.value);
-    if (minScore > 0) params.set('min_risk_score', String(minScore));
-    if (this.selectedDate) params.set('date', this.selectedDate);
 
     const list = document.getElementById('events-list');
     list.setAttribute('aria-busy', 'true');
@@ -252,13 +263,22 @@ class FireWatchApp {
       this.totalEvents = Number(headers.get('X-Total-Count') || data.length);
       this.renderEventsList();
       this.updateClusters();
-      this.updateHeatmap();
     } catch (error) {
       if (requestId !== this.eventsRequest) return;
       list.innerHTML = `<div class="placeholder error">No se pudieron cargar los focos: ${FW.escapeHtml(error.message)}. Prueba a recargar la página.</div>`;
     } finally {
       if (requestId === this.eventsRequest) list.removeAttribute('aria-busy');
     }
+  }
+
+  /** Abre el foco de un enlace compartido (?focus=lat,lon) una vez cargado el día. */
+  applyPendingFocus() {
+    if (!this.pendingFocus || !this.events.length) return;
+    const [lat, lon] = this.pendingFocus;
+    this.pendingFocus = null;
+    const close = (a, b) => Math.abs(a - b) < 10 ** -FOCUS_PRECISION;
+    const evt = this.events.find((e) => close(e.latitude, lat) && close(e.longitude, lon));
+    if (evt) this.selectEvent(evt, { fly: true, instant: true });
   }
 
   // ------------------------------------------------------------------
@@ -280,7 +300,7 @@ class FireWatchApp {
 
     const counts = stats.by_risk_level || {};
     dayEl.textContent = FW.capitalize(FW.formatDay(this.selectedDate, 'long'));
-    maxEl.textContent = stats.total ? `máx. ${FW.score(stats.max_risk_score)}` : '';
+    maxEl.textContent = stats.total ? `score máx. ${FW.score(stats.max_risk_score)}` : '';
     document.getElementById('kpi-total').textContent = FW.number(stats.total);
     document.getElementById('signature-unit').textContent = stats.total === 1 ? 'foco' : 'focos';
 
@@ -323,6 +343,7 @@ class FireWatchApp {
       FW.formatMonth(this.calYear, this.calMonth).replace(' de ', ' ')
     );
     this.updateMonthButtons();
+    this.updateDayNav();
 
     const byDate = new Map(this.history.map((day) => [day.date, day]));
     const first = new Date(Date.UTC(this.calYear, this.calMonth, 1));
@@ -380,7 +401,7 @@ class FireWatchApp {
   }
 
   // ------------------------------------------------------------------
-  // Capas del mapa
+  // Capa de focos
   // ------------------------------------------------------------------
 
   updateClusters() {
@@ -401,23 +422,7 @@ class FireWatchApp {
       return marker;
     });
     this.clusterLayer.addLayers(markers);
-  }
-
-  updateHeatmap() {
-    if (this.heatLayer) {
-      this.map.removeLayer(this.heatLayer);
-      this.heatLayer = null;
-    }
-    if (!this.layers.heat || !this.events.length) return;
-
-    const points = this.events.map((evt) => [evt.latitude, evt.longitude, (evt.risk_score || 0) + 0.15]);
-    this.heatLayer = L.heatLayer(points, {
-      radius: 26,
-      blur: 20,
-      maxZoom: 11,
-      minOpacity: 0.3,
-      gradient: { 0.2: '#6bb37d', 0.45: '#e2c044', 0.7: '#ee8b2c', 1.0: '#e04a3a' },
-    }).addTo(this.map);
+    if (!markers.length) this.pendingFocus = null;
   }
 
   // ------------------------------------------------------------------
@@ -425,7 +430,7 @@ class FireWatchApp {
   // ------------------------------------------------------------------
 
   /**
-   * Localidad reverse-geocodificada, escapada para innerHTML, o null.
+   * Localidad reverse-geocodificada, o null.
    *
    * El ámbito es España y el procesador descarta los puntos de otros países,
    * pero la rama extranjera queda como red de seguridad para filas antiguas o
@@ -450,15 +455,24 @@ class FireWatchApp {
     return `${evt.latitude.toFixed(4)}, ${evt.longitude.toFixed(4)}`;
   }
 
+  /** "14:21 UTC · noche", o null si FIRMS no dio la hora. */
+  passLabel(evt) {
+    if (!evt.acq_time) return null;
+    const period = evt.daynight === 'N' ? ' · noche' : evt.daynight === 'D' ? ' · día' : '';
+    return `${evt.acq_time} UTC${period}`;
+  }
+
   buildPopupHtml(evt) {
     const f = evt.risk_factors || {};
-    const rows = [
-      ['Score', FW.score(evt.risk_score)],
-      ['Brillo', evt.brightness ? `${evt.brightness.toFixed(1)} K` : 'N/D'],
-      ['Coordenadas', this.coords(evt)],
-    ];
+    const rows = [['Score', FW.score(evt.risk_score)]];
+    const pass = this.passLabel(evt);
+    if (pass) rows.push(['Paso', pass]);
+    if (evt.frp != null) rows.push(['Potencia', `${FW.decimal(evt.frp)} MW`]);
     if (f.temperature_c != null) {
-      rows.push(['Tiempo', `${f.temperature_c} °C · ${f.relative_humidity} % HR · ${f.wind_speed_kmh} km/h`]);
+      rows.push([
+        'Tiempo',
+        `${FW.decimal(f.temperature_c)} °C · ${FW.decimal(f.relative_humidity, 0)} % HR · ${FW.decimal(f.wind_speed_kmh, 0)} km/h`,
+      ]);
     }
     return `
       <div class="popup-title">
@@ -484,9 +498,8 @@ class FireWatchApp {
         : FW.number(this.events.length);
 
     if (!this.events.length) {
-      const filtered = this.riskSelect.value || Number(this.scoreSlider.value) > 0;
-      container.innerHTML = filtered
-        ? '<div class="placeholder">Ningún foco cumple los filtros. Baja el score mínimo o elige «Todos los niveles».</div>'
+      container.innerHTML = this.riskSelect.value
+        ? '<div class="placeholder">Ningún foco de este nivel. Elige «Todos» para ver el resto.</div>'
         : '<div class="placeholder">No hay focos este día.</div>';
       return;
     }
@@ -498,11 +511,15 @@ class FireWatchApp {
       row.type = 'button';
       row.className = 'event-row';
       row.dataset.index = String(index);
+      const details = [FW.RISK[key].label];
+      if (evt.acq_time) details.push(`${evt.acq_time} UTC`);
+      if (evt.frp != null) details.push(`${FW.decimal(evt.frp)} MW`);
+      else if (evt.brightness) details.push(`${evt.brightness.toFixed(0)} K`);
       row.innerHTML = `
         <span class="tick lvl-${key}" aria-hidden="true"></span>
         <span class="event-place">${FW.escapeHtml(this.placeLabel(evt))}</span>
         <span class="event-score">${FW.score(evt.risk_score)}</span>
-        <span class="event-sub">${FW.RISK[key].label} · ${evt.brightness ? `${evt.brightness.toFixed(0)} K` : 'sin brillo'} · ${this.coords(evt)}</span>`;
+        <span class="event-sub">${FW.escapeHtml(details.join(' · '))}</span>`;
       row.addEventListener('click', () => this.selectEvent(evt, { fly: true }));
       fragment.appendChild(row);
     });
@@ -511,12 +528,12 @@ class FireWatchApp {
     if (this.totalEvents > this.events.length) {
       const more = document.createElement('p');
       more.className = 'list-more';
-      more.textContent = `Se muestran los ${FW.number(this.events.length)} focos de mayor score. Filtra por nivel para ver el resto.`;
+      more.textContent = `Se muestran los ${FW.number(this.events.length)} focos de mayor score. El CSV los incluye todos.`;
       container.appendChild(more);
     }
   }
 
-  selectEvent(evt, { fly = false, fromMap = false } = {}) {
+  selectEvent(evt, { fly = false, fromMap = false, instant = false } = {}) {
     this.selectedEvent = evt;
     document.querySelectorAll('.event-row').forEach((row) => {
       const selected = this.events[Number(row.dataset.index)] === evt;
@@ -528,50 +545,96 @@ class FireWatchApp {
       }
     });
     this.renderInspector(evt);
+    this.writeUrlState();
 
     if (fly && evt._marker) {
-      this.map.flyTo([evt.latitude, evt.longitude], Math.max(this.map.getZoom(), 10), {
-        duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 0.8,
-      });
-      this.map.once('moveend', () => {
+      const reveal = () => {
         this.clusterLayer.zoomToShowLayer(evt._marker, () => evt._marker.openPopup());
-      });
+      };
+      // Un enlace compartido salta sin animación: al cargar, la capa de focos
+      // aún se está montando y un vuelo animado se interrumpía a medias.
+      const still = instant || matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (still) {
+        this.map.setView([evt.latitude, evt.longitude], Math.max(this.map.getZoom(), 11), {
+          animate: false,
+        });
+        reveal();
+      } else {
+        this.map.once('moveend', reveal);
+        this.map.flyTo([evt.latitude, evt.longitude], Math.max(this.map.getZoom(), 10), {
+          duration: 0.8,
+        });
+      }
     }
   }
 
-  closeInspector() {
+  closeInspector({ silent = false } = {}) {
+    if (!this.selectedEvent && document.getElementById('inspector-panel').hidden) return;
     this.selectedEvent = null;
     document.getElementById('inspector-panel').hidden = true;
     document.querySelectorAll('.event-row[aria-current]').forEach((row) => row.removeAttribute('aria-current'));
+    this.map.closePopup();
+    if (!silent) this.writeUrlState();
   }
 
   renderInspector(evt) {
     const key = FW.level(evt.risk_level);
     const f = evt.risk_factors || {};
     const parts = this.placeParts(evt);
-    const value = (v, unit) => (v == null ? 'N/D' : `${v} ${unit}`);
+    const value = (v, unit, digits = 1) => (v == null ? 'N/D' : `${FW.decimal(v, digits)} ${unit}`);
+    const fact = (label, content, extra = '') =>
+      `<div${extra}><dt>${label}</dt><dd>${FW.escapeHtml(content)}</dd></div>`;
 
     document.getElementById('inspector-title').innerHTML = parts
       ? `${FW.escapeHtml(parts.name)}${parts.region ? `<small>${FW.escapeHtml(parts.region)}</small>` : ''}`
       : 'Localidad sin resolver<small>Pendiente de geocodificar</small>';
 
     const dry = f.fuel_moisture_pct != null && f.fuel_moisture_pct < 10;
+    const pass = this.passLabel(evt);
+    const satellite = FW.satelliteName(evt.satellite);
+    const confidence = FW.confidenceLabel(evt.confidence);
+    const osm = `https://www.openstreetmap.org/?mlat=${evt.latitude}&mlon=${evt.longitude}#map=13/${evt.latitude}/${evt.longitude}`;
+
     document.getElementById('inspector-content').innerHTML = `
       <div class="inspector-score">
         <strong style="color:${FW.RISK[key].color}">${FW.score(evt.risk_score)}</strong>
         ${FW.riskBadge(key)}
       </div>
+      <h3 class="facts-title">Detección</h3>
       <dl class="facts">
-        <div><dt>Fecha (UTC)</dt><dd>${FW.escapeHtml(FW.formatDay(evt.acq_date, 'shortYear'))}</dd></div>
-        <div><dt>Coordenadas</dt><dd>${this.coords(evt)}</dd></div>
-        <div><dt>Brillo del píxel</dt><dd>${evt.brightness ? `${evt.brightness.toFixed(1)} K` : 'N/D'}</dd></div>
-        <div><dt>Humedad del combustible</dt><dd class="${dry ? 'warn' : ''}">${value(f.fuel_moisture_pct, '%')}</dd></div>
-        <div><dt>Temperatura (2 m)</dt><dd>${value(f.temperature_c, '°C')}</dd></div>
-        <div><dt>Humedad relativa</dt><dd>${value(f.relative_humidity, '%')}</dd></div>
-        <div><dt>Viento (10 m)</dt><dd>${value(f.wind_speed_kmh, 'km/h')}</dd></div>
-        <div><dt>Índice de propagación</dt><dd>${FW.escapeHtml(f.spread_index ?? 'N/D')}</dd></div>
-      </dl>`;
+        ${fact('Fecha', FW.formatDay(evt.acq_date, 'shortYear'))}
+        ${fact('Paso del satélite', pass || 'N/D')}
+        ${fact('Potencia radiativa', value(evt.frp, 'MW'))}
+        ${fact('Brillo del píxel', value(evt.brightness, 'K'))}
+        ${fact('Satélite', satellite || 'N/D')}
+        ${fact('Confianza', confidence || 'N/D')}
+        ${fact('Coordenadas', this.coords(evt), ' class="wide"')}
+      </dl>
+      <h3 class="facts-title">Meteorología en el paso</h3>
+      <dl class="facts">
+        <div><dt>Humedad del combustible</dt><dd class="${dry ? 'warn' : ''}">${FW.escapeHtml(value(f.fuel_moisture_pct, '%'))}</dd></div>
+        ${fact('Temperatura (2 m)', value(f.temperature_c, '°C'))}
+        ${fact('Humedad relativa', value(f.relative_humidity, '%', 0))}
+        ${fact('Viento (10 m)', value(f.wind_speed_kmh, 'km/h', 0))}
+      </dl>
+      <div class="inspector-actions">
+        <button type="button" class="btn btn-small" id="btn-copy-link">Copiar enlace</button>
+        <a class="btn btn-small" href="${osm}" target="_blank" rel="noopener">Abrir en OpenStreetMap</a>
+      </div>
+      <p class="inspector-note" id="copy-feedback" role="status"></p>`;
+
+    document.getElementById('btn-copy-link').addEventListener('click', () => this.copyLink());
     document.getElementById('inspector-panel').hidden = false;
+  }
+
+  async copyLink() {
+    const feedback = document.getElementById('copy-feedback');
+    try {
+      await navigator.clipboard.writeText(location.href);
+      feedback.textContent = 'Enlace copiado. Abre este foco en este mismo día.';
+    } catch {
+      feedback.textContent = 'No se pudo copiar. Copia la dirección de la barra del navegador.';
+    }
   }
 }
 

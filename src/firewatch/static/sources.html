@@ -4,11 +4,16 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#141c21">
-  <title>Fuentes y método · FireWatch</title>
+  <meta name="description" content="Fuentes de datos, metodología, estado del servicio y privacidad de FireWatch.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="FireWatch">
+  <meta property="og:description" content="Fuentes de datos, metodología, estado del servicio y privacidad de FireWatch.">
+  <title>Fuentes, método y estado · FireWatch</title>
+  <meta property="og:title" content="Fuentes, método y estado · FireWatch">
   <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
   <link rel="preload" href="/public/fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/public/fonts/barlow-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/static/style.css?v=24">
+  <link rel="stylesheet" href="/static/style.css?v=25">
 </head>
 <body>
   <a class="skip-link" href="#main">Saltar al contenido</a>
@@ -29,12 +34,12 @@
       <span class="status" id="system-status" role="status">
         <span class="status-dot"></span><span class="status-text">Conectando…</span>
       </span>
-      <button type="button" id="btn-logout" class="btn">Salir</button>
+      <button type="button" id="btn-logout" class="btn" hidden>Salir</button>
     </div>
   </header>
 
   <main class="page doc" id="main">
-    <h1 class="page-title">Fuentes y método</h1>
+    <h1 class="page-title">Fuentes, método y estado</h1>
     <p class="page-lede">
       De dónde salen los datos y cómo se convierten en riesgo. FireWatch combina detecciones
       de satélite, meteorología, geocodificación y un modelo de aprendizaje automático;
@@ -138,8 +143,8 @@
           <h3>Cartografía y librerías</h3>
           <span class="source-role">Visualización</span>
           <p>
-            Leaflet dibuja los mapas; Leaflet.heat y Leaflet.markercluster añaden la capa de
-            densidad y la agrupación de focos. Todo se sirve desde este mismo servidor. El mapa
+            Leaflet dibuja los mapas y Leaflet.markercluster agrupa los focos cercanos. Todo se
+            sirve desde este mismo servidor. El mapa
             base es el lienzo gris oscuro de Esri, configurable con <code>MAP_TILE_URL</code>.
           </p>
           <dl class="source-meta">
@@ -160,7 +165,7 @@
         que mañana haya un incendio en cada provincia.</p>
 
       <div class="method">
-        <article>
+        <article id="riesgo">
           <h3>Riesgo de un foco</h3>
           <p>Índice heurístico por detección. Combina tres señales cuando hay meteorología:</p>
           <div class="formula">score = 0,45·brillo + 0,35·sequedad + 0,20·viento</div>
@@ -175,7 +180,9 @@
             <span class="risk-badge lvl-high">Alto 0,50–0,74</span>
             <span class="risk-badge lvl-extreme">Extremo ≥ 0,75</span>
           </div>
-          <p class="method-note">Si falta la meteorología, el score es solo el brillo normalizado.</p>
+          <p class="method-note">Si falta la meteorología, el score es solo el brillo normalizado.
+            La ficha de cada foco muestra además la potencia radiativa (FRP, en megavatios), la
+            hora del paso y la confianza que publica FIRMS; esos datos no entran en el score.</p>
         </article>
 
         <article>
@@ -220,6 +227,37 @@
       </div>
     </section>
 
+    <section class="doc-section" id="estado" aria-labelledby="status-title">
+      <h2 id="status-title">Estado del servicio</h2>
+      <p>Se comprueba al abrir esta página. Los focos llegan cada 30 minutos y el pronóstico se
+        recalcula cada 3 horas; si alguna parte se para, aparece aquí.</p>
+      <div class="status-panel" id="status-panel" aria-live="polite">
+        <p class="placeholder">Consultando el estado…</p>
+      </div>
+    </section>
+
+    <section class="doc-section" id="privacidad" aria-labelledby="privacy-title">
+      <h2 id="privacy-title">Privacidad</h2>
+      <div class="limits">
+        <div>
+          <strong>Sin seguimiento</strong>
+          <p>No hay analítica, publicidad ni scripts de terceros. Todo el código y las
+            tipografías se sirven desde este servidor.</p>
+        </div>
+        <div>
+          <strong>Una sola cookie, técnica</strong>
+          <p>Solo existe si el despliegue pide clave de acceso: guarda la sesión durante
+            12&nbsp;horas y se borra al salir. No necesita consentimiento porque no rastrea.</p>
+        </div>
+        <div>
+          <strong>El mapa base es externo</strong>
+          <p>Las teselas del mapa se piden a los servidores de Esri, que reciben tu dirección IP
+            como en cualquier mapa web. FireWatch no les envía nada más.</p>
+        </div>
+      </div>
+      <p class="contact" id="contact" hidden></p>
+    </section>
+
     <footer class="doc-footer">
       <p>
         Atribuciones: NASA FIRMS/LANCE; EFFIS / Copernicus Emergency Management Service;
@@ -231,6 +269,7 @@
     </footer>
   </main>
 
-  <script src="/static/common.js?v=2"></script>
+  <script src="/static/common.js?v=4"></script>
+  <script src="/static/sources.js?v=1"></script>
 </body>
 </html>

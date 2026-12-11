@@ -1,8 +1,9 @@
 /**
- * Código compartido por las cuatro páginas protegidas.
+ * Código compartido por las cuatro páginas (mapa, estadísticas, pronóstico, fuentes).
  *
- * - Redirige al login ante cualquier 401 (sesión caducada o revocada).
- * - Barra superior: estado de la base de datos, frescura de los datos y salida.
+ * - Redirige al login ante cualquier 401 (sesión caducada o revocada). Con
+ *   PUBLIC_ACCESS no hay 401 de lectura y el botón «Salir» no se muestra.
+ * - Barra superior: estado del servicio (GET /api/v1/status) y frescura de los datos.
  * - Formato con Intl (es-ES, fechas en UTC: FIRMS fecha sus pasadas en UTC).
  * - Mapa base configurable desde el servidor (GET /api/v1/meta).
  */
@@ -69,6 +70,19 @@ const FW = (() => {
     return numberFormat.format(Number(value || 0));
   }
 
+  const decimalFormats = new Map();
+  /** Número con ``digits`` decimales fijos en formato español ("15,7"). */
+  function decimal(value, digits = 1) {
+    if (value == null || !Number.isFinite(Number(value))) return null;
+    if (!decimalFormats.has(digits)) {
+      decimalFormats.set(
+        digits,
+        new Intl.NumberFormat(LOCALE, { minimumFractionDigits: digits, maximumFractionDigits: digits })
+      );
+    }
+    return decimalFormats.get(digits).format(Number(value));
+  }
+
   function score(value) {
     return scoreFormat.format(Number(value || 0));
   }
@@ -121,6 +135,44 @@ const FW = (() => {
   function capitalize(text) {
     const value = String(text || '');
     return value.charAt(0).toLocaleUpperCase(LOCALE) + value.slice(1);
+  }
+
+  /** Nombre del satélite a partir del código de FIRMS. */
+  const SATELLITES = {
+    N: 'Suomi NPP',
+    N20: 'NOAA-20',
+    N21: 'NOAA-21',
+    '1': 'NOAA-20',
+    '2': 'NOAA-21',
+    T: 'Terra',
+    A: 'Aqua',
+    Terra: 'Terra',
+    Aqua: 'Aqua',
+  };
+
+  function satelliteName(code) {
+    if (!code) return null;
+    return SATELLITES[code] || code;
+  }
+
+  const CONFIDENCE = { low: 'Baja', nominal: 'Normal', high: 'Alta' };
+
+  function confidenceLabel(value) {
+    return CONFIDENCE[value] || null;
+  }
+
+  const dateTimeFormat = new Intl.DateTimeFormat(LOCALE, {
+    timeZone: 'Europe/Madrid',
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  /** Instante ISO -> "11 dic, 18:42" en hora peninsular. */
+  function formatDateTime(iso) {
+    if (!iso) return '—';
+    return dateTimeFormat.format(new Date(iso));
   }
 
   function formatMonth(year, month) {
@@ -222,36 +274,60 @@ const FW = (() => {
     });
   }
 
-  async function checkHealth() {
-    const status = document.getElementById('system-status');
-    if (!status) return;
-    const dot = status.querySelector('.status-dot');
-    const text = status.querySelector('.status-text');
+  /**
+   * Estado del servicio. Lo comparten la barra superior y /sources; una sola
+   * petición por minuto como mucho, aunque lo pidan varios sitios.
+   */
+  let statusCache = null;
+  function serviceStatus({ fresh = false } = {}) {
+    const stale = !statusCache || Date.now() - statusCache.at > 55000;
+    if (fresh || stale) {
+      const promise = getJson('/api/v1/status');
+      statusCache = { at: Date.now(), promise };
+      promise.catch(() => {
+        statusCache = null;
+      });
+    }
+    return statusCache.promise;
+  }
+
+  async function updateStatusBadge() {
+    const badge = document.getElementById('system-status');
+    const freshness = document.getElementById('freshness');
+    if (!badge) return;
+    const dot = badge.querySelector('.status-dot');
+    const text = badge.querySelector('.status-text');
     try {
-      const response = await fetch('/health/db', { cache: 'no-store' });
-      const online = response.ok;
-      dot.className = `status-dot ${online ? 'online' : 'offline'}`;
-      text.textContent = online ? 'En línea' : 'Base de datos no disponible';
-      status.title = online
-        ? 'API y base de datos responden'
-        : 'La API responde, pero PostgreSQL no';
-    } catch {
+      const status = await serviceStatus();
+      const ok = status.status === 'ok';
+      dot.className = `status-dot ${ok ? 'online' : 'warning'}`;
+      text.textContent = ok ? 'Al día' : 'Con retraso';
+      badge.title = ok
+        ? `Última actualización: ${formatDateTime(status.last_ingest_at)}`
+        : status.issues.join('. ');
+      if (freshness) {
+        freshness.innerHTML = status.last_detection_date
+          ? `Focos hasta el <strong>${escapeHtml(formatDay(status.last_detection_date, 'shortYear'))}</strong>`
+          : 'Sin focos almacenados';
+      }
+    } catch (error) {
+      const offline = !error.status;
       dot.className = 'status-dot offline';
-      text.textContent = 'Sin conexión';
-      status.title = 'No se puede contactar con el servidor';
+      text.textContent = offline ? 'Sin conexión' : 'Servicio no disponible';
+      badge.title = offline
+        ? 'No se puede contactar con el servidor'
+        : 'El servidor responde, pero la base de datos no';
     }
   }
 
-  async function showFreshness() {
-    const element = document.getElementById('freshness');
-    if (!element) return;
+  async function applyAccessMode() {
+    const logout = document.getElementById('btn-logout');
+    if (!logout) return;
     try {
-      const stats = await getJson('/api/v1/fire/stats');
-      element.innerHTML = stats.last_date
-        ? `Focos hasta el <strong>${escapeHtml(formatDay(stats.last_date, 'shortYear'))}</strong>`
-        : 'Sin focos almacenados';
+      const { authenticated } = await meta();
+      logout.hidden = !authenticated;
     } catch {
-      element.textContent = '';
+      /* sin meta, se deja como está */
     }
   }
 
@@ -265,13 +341,13 @@ const FW = (() => {
       }
     });
 
-    checkHealth();
-    showFreshness();
+    applyAccessMode();
+    updateStatusBadge();
     setInterval(() => {
-      if (!document.hidden) checkHealth();
-    }, 30000);
+      if (!document.hidden) updateStatusBadge();
+    }, 60000);
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) checkHealth();
+      if (!document.hidden) updateStatusBadge();
     });
   }
 
@@ -282,13 +358,18 @@ const FW = (() => {
     level,
     riskBadge,
     number,
+    decimal,
     score,
     percent,
     parseDay,
     isoDay,
     shiftDay,
     formatDay,
+    formatDateTime,
     formatMonth,
+    satelliteName,
+    confidenceLabel,
+    serviceStatus,
     capitalize,
     fetchJson,
     getJson,
