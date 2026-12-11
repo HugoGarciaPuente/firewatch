@@ -14,8 +14,14 @@ JavaScript del navegador ni en una URL, por lo que un ataque XSS persistente o u
 enlace compartido no pueden filtrarla.
 
 La cookie de sesión está firmada con HMAC-SHA256 de la biblioteca estándar en lugar de
-añadir dependencias externas. La carga útil es deliberadamente mínima (marcas temporales de
-emisión y expiración exclusivamente) -- la cookie concede acceso, no transporta datos.
+añadir dependencias externas. La carga útil es deliberadamente mínima (identificador,
+emisión y expiración) -- la cookie concede acceso, no transporta datos.
+
+El identificador (``jti``) existe para poder revocar: sin él, ``/auth/logout`` solo
+borraba la cookie del navegador y una copia robada seguía valiendo hasta expirar.
+La lista de revocación vive en memoria del proceso; con un único worker de uvicorn
+(el despliegue de Compose) es suficiente. Varios workers necesitarían un almacén
+compartido, o rotar ``SESSION_SECRET`` para cerrar todas las sesiones a la vez.
 """
 
 from __future__ import annotations
@@ -24,6 +30,8 @@ import base64
 import hmac
 import json
 import logging
+import secrets
+import threading
 import time
 from hashlib import sha256
 from typing import Optional
@@ -38,11 +46,16 @@ SESSION_COOKIE = "firewatch_session"
 _UNAUTHORIZED = status.HTTP_401_UNAUTHORIZED
 
 
-def _source(request: Request) -> str:
-    """Dirección del cliente obtenida por mejor esfuerzo para el registro de auditoría (ver ratelimit.py)."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+def client_address(request: Request) -> str:
+    """
+    Dirección del cliente para el límite de tasa y el registro de auditoría.
+
+    Se usa ``request.client.host`` y nunca la cabecera ``X-Forwarded-For`` en bruto:
+    cualquiera puede enviarla, y leerla aquí permitía estrenar un cubo del limitador
+    en cada intento cambiando su valor. Detrás de un proxy inverso de confianza,
+    uvicorn (``--proxy-headers`` + ``FORWARDED_ALLOW_IPS``) ya reescribe
+    ``client.host`` con la IP real, y solo cuando la petición viene de ese proxy.
+    """
     return request.client.host if request.client else "unknown"
 
 
@@ -77,7 +90,7 @@ async def require_api_key(
     if not verify_api_key(x_api_key):
         logger.warning(
             "Petición rechazada con API key ausente o inválida desde %s ua=%r",
-            _source(request),
+            client_address(request),
             request.headers.get("user-agent", "-")[:80],
         )
         raise HTTPException(
@@ -102,46 +115,100 @@ def _b64decode(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + padding)
 
 
+class _RevokedSessions:
+    """Identificadores de sesión cerrados, conservados solo hasta su expiración."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def add(self, jti: str, exp: int) -> None:
+        with self._lock:
+            self._prune(int(time.time()))
+            self._entries[jti] = exp
+
+    def __contains__(self, jti: object) -> bool:
+        with self._lock:
+            return jti in self._entries
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def _prune(self, now: int) -> None:
+        # Un token expirado ya es inválido por sí mismo: guardarlo más no aporta.
+        for key in [k for k, exp in self._entries.items() if exp <= now]:
+            del self._entries[key]
+
+
+revoked_sessions = _RevokedSessions()
+
+
 def issue_session(max_age: Optional[int] = None) -> str:
     """Crea un token de sesión firmado válido durante ``max_age`` segundos."""
     ttl = max_age if max_age is not None else settings.SESSION_MAX_AGE
     now = int(time.time())
-    payload = _b64encode(json.dumps({"iat": now, "exp": now + ttl}).encode())
+    claims = {"jti": secrets.token_urlsafe(12), "iat": now, "exp": now + ttl}
+    payload = _b64encode(json.dumps(claims).encode())
     signature = hmac.new(
         settings.SESSION_SECRET.encode(), payload.encode(), sha256
     ).digest()
     return payload + "." + _b64encode(signature)
 
 
-def verify_session(token: Optional[str]) -> bool:
+def _session_claims(token: Optional[str]) -> Optional[dict]:
     """
-    Valida la firma y expiración de un token de sesión.
+    Devuelve las claims de un token válido, o ``None``.
 
     La firma se comprueba antes de confiar en la carga útil, y una entrada malformada
     nunca eleva una excepción: una cookie no válida simplemente no es una sesión válida.
     """
     secret = settings.SESSION_SECRET
     if not secret or not token:
-        return False
+        return None
 
     payload, _, signature = token.rpartition(".")
     if not payload or not signature:
-        return False
+        return None
 
     expected = hmac.new(secret.encode(), payload.encode(), sha256).digest()
     try:
         provided_sig = _b64decode(signature)
     except Exception:
-        return False
+        return None
     if not hmac.compare_digest(provided_sig, expected):
-        return False
+        return None
 
     try:
         claims = json.loads(_b64decode(payload))
+        expires = int(claims.get("exp", 0))
     except Exception:
-        return False
+        return None
 
-    return int(time.time()) < int(claims.get("exp", 0))
+    if int(time.time()) >= expires:
+        return None
+    if claims.get("jti") in revoked_sessions:
+        return None
+    return claims
+
+
+def verify_session(token: Optional[str]) -> bool:
+    """Indica si el token es una sesión firmada, vigente y no revocada."""
+    return _session_claims(token) is not None
+
+
+def revoke_session(token: Optional[str]) -> bool:
+    """
+    Invalida una sesión en el servidor. Devuelve si había una sesión que cerrar.
+
+    Los tokens sin ``jti`` (emitidos por versiones anteriores) no pueden revocarse
+    individualmente; caducan solos con ``SESSION_MAX_AGE``.
+    """
+    claims = _session_claims(token)
+    if not claims or not claims.get("jti"):
+        return False
+    revoked_sessions.add(claims["jti"], int(claims["exp"]))
+    return True
 
 
 async def require_session(firewatch_session: Optional[str] = Cookie(default=None)) -> str:
@@ -154,6 +221,41 @@ async def require_session(firewatch_session: Optional[str] = Cookie(default=None
             headers={"WWW-Authenticate": "Session"},
         )
     return "session"
+
+
+async def require_page_session(
+    firewatch_session: Optional[str] = Cookie(default=None),
+) -> str:
+    """
+    Igual que :func:`require_session`, pero para páginas HTML.
+
+    Un navegador sin sesión que abre ``/dashboard`` debe acabar en el formulario
+    de login, no ante un JSON ``{"detail": ...}``. La página sigue sin servirse:
+    la respuesta es una redirección 303, sin el HTML protegido.
+    """
+    if not verify_session(firewatch_session):
+        raise HTTPException(
+            status_code=status.HTTP_303_SEE_OTHER,
+            detail="Authentication required",
+            headers={"Location": "/login"},
+        )
+    return "session"
+
+
+async def require_session_or_api_key(
+    request: Request,
+    firewatch_session: Optional[str] = Cookie(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+) -> str:
+    """
+    Acepta una sesión de navegador o la cabecera ``X-API-Key``.
+
+    Solo para endpoints de automatización (``POST /api/v1/fire/ingest``): un cron
+    o un script no tiene por qué simular un login para disparar una ingesta.
+    """
+    if verify_session(firewatch_session):
+        return "session"
+    return await require_api_key(request, x_api_key)
 
 
 def set_session_cookie(response, token: str) -> None:

@@ -28,22 +28,23 @@ RUN useradd --create-home --uid 10001 firewatch \
     && mkdir -p /app/logs \
     && chown -R firewatch:firewatch /app
 
-# --- Código fuente de la aplicación, compartido por los cuatro targets ----
-FROM base AS source
-
-COPY src/ ./src/
-COPY pyproject.toml README.md ./
-RUN pip install --no-cache-dir --no-deps -e .
+# Cada tier instala primero sus dependencias y copia el código después: un
+# cambio en src/ reutiliza la capa de pip en caché y la reconstrucción tarda
+# segundos en lugar de minutos. El paquete se instala en modo editable para que
+# static/ y public/ se sirvan desde /app/src tal como están en el repositorio.
 
 # =========================================================================
 # Tier 1: acquisition (adquisición e ingesta)
 # =========================================================================
-FROM source AS acquisition
+FROM base AS acquisition
 
 COPY requirements/base.txt requirements/acquisition.txt ./requirements/
 # Instala únicamente base.txt. Sin psycopg2-binary ni fastapi: este nivel
 # no puede escribir directamente en la base de datos ni por error accidental.
 RUN pip install --no-cache-dir -r requirements/acquisition.txt
+COPY pyproject.toml README.md ./
+COPY src/ ./src/
+RUN pip install --no-cache-dir --no-deps -e .
 
 USER firewatch
 CMD ["python", "-m", "firewatch.runner", "daily", "--days", "3", "--interval-minutes", "30"]
@@ -51,10 +52,13 @@ CMD ["python", "-m", "firewatch.runner", "daily", "--days", "3", "--interval-min
 # =========================================================================
 # Tier 2: processing (procesamiento y persistencia)
 # =========================================================================
-FROM source AS processing
+FROM base AS processing
 
 COPY requirements/base.txt requirements/processing.txt ./requirements/
 RUN pip install --no-cache-dir -r requirements/processing.txt
+COPY pyproject.toml README.md ./
+COPY src/ ./src/
+RUN pip install --no-cache-dir --no-deps -e .
 
 USER firewatch
 CMD ["python", "-m", "firewatch.runner", "process"]
@@ -65,10 +69,13 @@ CMD ["python", "-m", "firewatch.runner", "process"]
 # Se define antes de api a propósito: el último stage es la imagen por defecto
 # si un servicio olvida build.target, y ese fallback debe seguir siendo api.
 # =========================================================================
-FROM source AS forecast
+FROM base AS forecast
 
 COPY requirements/base.txt requirements/processing.txt requirements/forecast.txt ./requirements/
 RUN pip install --no-cache-dir -r requirements/forecast.txt
+COPY pyproject.toml README.md ./
+COPY src/ ./src/
+RUN pip install --no-cache-dir --no-deps -e .
 
 USER firewatch
 # 3 h: los modelos regionales de Open-Meteo se actualizan con esa cadencia.
@@ -78,10 +85,13 @@ CMD ["python", "-m", "firewatch.runner", "forecast", "--loop", "--interval-minut
 # =========================================================================
 # Tier 3: api (servidor web y dashboard)
 # =========================================================================
-FROM source AS api
+FROM base AS api
 
 COPY requirements/base.txt requirements/processing.txt requirements/api.txt ./requirements/
 RUN pip install --no-cache-dir -r requirements/api.txt
+COPY pyproject.toml README.md ./
+COPY src/ ./src/
+RUN pip install --no-cache-dir --no-deps -e .
 
 USER firewatch
 EXPOSE 8000
@@ -90,6 +100,10 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD python -c "import httpx,sys; sys.exit(0 if httpx.get('http://127.0.0.1:8000/health', timeout=4).status_code==200 else 1)"
 
+# --proxy-headers solo confía en X-Forwarded-For/-Proto de las IP listadas en
+# FORWARDED_ALLOW_IPS (por defecto 127.0.0.1). Detrás de un proxy inverso en
+# otra máquina o contenedor, defina esa variable con su IP; nunca use "*" si
+# el puerto 8000 es alcanzable directamente, o el límite de login se evade.
 CMD ["uvicorn", "firewatch.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
 
 # Sin HEALTHCHECK en acquisition, processing ni forecast deliberadamente: estas

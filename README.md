@@ -24,6 +24,8 @@ El riesgo es un score de 0 a 1 que combina la temperatura de brillo del satélit
 
 El clima se pide para el día del foco y, cuando FIRMS da `acq_time`, para la hora del sobrevuelo (UTC): un foco nocturno se puntúa con la noche, no con el máximo de la tarde. Si no hay hora, se usan los extremos del día (máxima temperatura, mínima humedad y máximo viento). Para fechas fuera de la ventana de previsión de Open-Meteo (~30 días) se consulta su archivo ERA5, con las mismas variables horarias.
 
+Los focos se piden al producto `VIIRS_NOAA20_NRT`. El histórico hasta el 2 de noviembre de 2026 viene de `VIIRS_SNPP_NRT`, que dejó de publicar ese día; `runner daily` comprueba en cada vuelta la disponibilidad del producto configurado y falla con un mensaje claro (y la lista de productos vigentes) si lleva más de 3 días sin datos, en lugar de dar por buena una ingesta vacía.
+
 La zona vigilada es España: península, Baleares y Canarias. Las cajas geográficas están ajustadas para dejar fuera la costa de Argelia. Al ser cajas rectangulares, también capturan puntos de Portugal y del sur de Francia; el país real se conoce al geocodificar el punto, así que el procesador descarta lo que no esté en `FIREWATCH_COUNTRY_CODES` (por defecto `es`) y `runner purge-out-of-scope` limpia el histórico ingestado antes de ese filtro.
 
 Los datos de FIRMS son puntos (centros de píxel), no perímetros de incendio, así que el mapa de focos muestra puntos y no polígonos. La sección `/forecast` colorea límites provinciales administrativos para representar la probabilidad; tampoco son perímetros de incendio.
@@ -50,8 +52,9 @@ src/firewatch/
 ├── clients/         # FIRMS, EFFIS, Open-Meteo (caché por celda 0.25° y fecha), Nominatim
 ├── services/        # ingestion, processing, risk, labels, provinces, panel, forecast
 ├── ml/              # features, métricas, entrenamiento e inferencia del modelo a 24 h
-├── api/             # app FastAPI, endpoints, autenticación, rate limit
-├── static/          # dashboard, estadísticas y mapa de pronóstico (HTML, JS, CSS, GeoJSON)
+├── api/             # app FastAPI, endpoints, esquemas, conexión a BD, autenticación, rate limit
+├── static/          # páginas protegidas: dashboard, estadísticas, pronóstico, fuentes (+ Leaflet en vendor/)
+├── public/          # lo único servido sin sesión: script del login, tipografías y favicon
 └── tests/
 ```
 
@@ -82,7 +85,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-El dashboard queda en http://localhost:8080/dashboard. Al entrar pide la `API_KEY` y, si es correcta, crea una cookie de sesión de 12 horas. Con `APP_ENV=production` se desactivan `/docs` y `/redoc`, y la API no arranca si las claves faltan o son débiles.
+El dashboard queda en http://localhost:8080/dashboard (`/` redirige allí). Al entrar pide la `API_KEY` y, si es correcta, crea una cookie de sesión de 12 horas. Con `APP_ENV=production` se desactivan `/docs` y `/redoc`, y la API no arranca si las claves faltan o son débiles.
 
 El servicio `refresh` consulta FIRMS cada `REFRESH_INTERVAL_MINUTES` (30 min por defecto): la latencia NRT es de 1–3 h, así que 30 min recoge cada lote nuevo sin reenviar la ventana de 3 días demasiado a menudo. El servicio `forecast` monta `./data/models` en solo lectura y ejecuta `runner forecast --loop` cada `FORECAST_INTERVAL_MINUTES` (3 h por defecto), que es la cadencia de los modelos regionales de Open-Meteo. Genera antes el artefacto con `python -m firewatch.ml.train`; si falta `data/models/hgb.joblib`, el worker registra el error y conserva las predicciones anteriores. El pronóstico no depende de que termine el refresco de FIRMS, pero con estas cadencias el mapa no queda desfasado. Si cambias los intervalos en `.env`, recrea los workers con `docker compose up -d refresh forecast`.
 
@@ -127,6 +130,12 @@ python -m firewatch.runner geocode-backfill --limit 50
 # Borrar focos ya guardados fuera del ámbito (Portugal, sur de Francia)
 python -m firewatch.runner purge-out-of-scope --dry-run
 python -m firewatch.runner purge-out-of-scope
+
+# Unificar los nombres de provincia guardados con el catálogo INE (sin red, idempotente).
+# Corrige filas antiguas con nombres bilingües ("Alacant / Alicante") o con la
+# merindad navarra en lugar de "Navarra".
+python -m firewatch.runner normalize-provinces --dry-run
+python -m firewatch.runner normalize-provinces
 
 # Panel provincia-día para el modelo (necesita Postgres)
 python -m firewatch.runner panel --start-date 2017-01-01 --end-date 2026-10-25 --min-area-ha 10 --output data/panel_province_day.csv
@@ -255,17 +264,18 @@ polígonos son límites administrativos, no perímetros de incendio.
 
 ### API
 
-Salvo `/`, `/health`, `/health/db` y las rutas `/login` y `/auth/*`, todo requiere sesión.
+Salvo `/`, `/health`, `/health/db`, `/login`, `/auth/*` y `/public/*`, todo requiere sesión. Las páginas sin sesión redirigen a `/login` (303); las rutas `/api/v1/*` responden 401. Los parámetros inválidos (fecha mal formada, `bbox` fuera de rango, nivel de riesgo desconocido) devuelven 422, y una caída de PostgreSQL devuelve 503 sin detalles internos.
 
 | Endpoint | Descripción |
 |---|---|
-| `GET /api/v1/fire/events` | Focos. Filtros: `date`, `risk_level`, `min_risk_score`, `bbox` (`S,W,N,E`), `limit` |
+| `GET /api/v1/fire/events` | Focos. Filtros: `date`, `risk_level`, `min_risk_score`, `bbox` (`S,W,N,E`), `limit`. La cabecera `X-Total-Count` da el total sin `limit` |
 | `GET /api/v1/fire/stats` | Conteos por nivel de riesgo y score máximo, global o de un día (`?date=`) |
 | `GET /api/v1/fire/dates` | Fechas con datos, con total y riesgo máximo de cada una |
 | `GET /api/v1/fire/locality-stats` | Agregación por provincia y municipio; filtros `date`, `start_date`, `end_date`, `province`, `limit` |
 | `GET /api/v1/fire/provinces` | Provincias con focos (solo el ámbito vigilado), para el selector |
 | `GET /api/v1/fire/forecast` | Pronóstico ML provincial a 24 h; por defecto, la última `target_date` y el modelo más reciente. Filtros opcionales `date`, `model` |
-| `POST /api/v1/fire/ingest` | Lanza una ingesta manual por API (`?bbox=&date=`). No está expuesto en el dashboard |
+| `POST /api/v1/fire/ingest` | Lanza una ingesta manual (`?bbox=&date=`). Acepta sesión o la cabecera `X-API-Key`, para automatización. No está expuesto en el dashboard |
+| `GET /api/v1/meta` | Versión de la aplicación y configuración del mapa base |
 | `GET /dashboard` | Interfaz web (mapa de focos FIRMS) |
 | `GET /stats` | Interfaz web de estadísticas |
 | `GET /forecast` | Interfaz web del mapa provincial de pronóstico a 24 h |
@@ -275,6 +285,43 @@ Salvo `/`, `/health`, `/health/db` y las rutas `/login` y `/auth/*`, todo requie
 
 ```bash
 python -m pytest
+python -m ruff check src
 ```
 
-Son 243 tests que no necesitan red ni contenedores: usan `httpx.MockTransport` y fakes en memoria para Kafka y la base de datos.
+Son 267 tests que no necesitan red ni contenedores: usan `httpx.MockTransport` y fakes en memoria para Kafka y la base de datos. GitHub Actions (`.github/workflows/ci.yml`) ejecuta ruff, pytest y la construcción de las cuatro imágenes en cada push y pull request.
+
+## Despliegue en producción
+
+La pila está pensada para una sola máquina con Docker. La API solo escucha en loopback (`127.0.0.1:${API_PORT}`), así que para publicarla hace falta un proxy inverso con HTTPS delante.
+
+1. En `.env`:
+   - `APP_ENV=production`: desactiva `/docs`, `/redoc` y `/openapi.json`, y la API se niega a arrancar si `API_KEY` o `SESSION_SECRET` faltan, son iguales o son cortos (`SESSION_SECRET` ≥ 32 caracteres).
+   - `SESSION_COOKIE_SECURE=true`: la cookie solo viaja por HTTPS y se activa HSTS.
+   - `FORWARDED_ALLOW_IPS=<IP del proxy>`: uvicorn solo acepta `X-Forwarded-For` de esa IP. El límite de intentos de login usa la IP del cliente; con `*` y el puerto accesible directamente, cualquiera podría saltárselo cambiando la cabecera.
+   - `NOMINATIM_USER_AGENT` con una URL o correo de contacto, como exige la política de uso de Nominatim.
+   - `POSTGRES_PASSWORD` fuerte (solo se aplica al crear el volumen).
+2. Un proxy inverso mínimo con [Caddy](https://caddyserver.com/), que obtiene el certificado automáticamente:
+
+   ```
+   firewatch.ejemplo.es {
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+
+3. `docker compose up -d --build` y comprobar `docker compose ps` y `curl -fsS https://firewatch.ejemplo.es/health`.
+
+Seguridad incluida: cookie de sesión firmada `HttpOnly` + `SameSite=Strict` que se revoca en el servidor al cerrar sesión; la clave nunca se guarda en el navegador; límite de 5 intentos de login por minuto y cliente; cabeceras `Content-Security-Policy` (sin scripts inline ni CDN: Leaflet y las tipografías se sirven desde el propio servidor), `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy` y `Cache-Control: no-store` en la API.
+
+Mapa base: por defecto se usan las teselas *Dark Gray Canvas* de Esri, que no necesitan clave. Antes de un despliegue público, revisa los términos del proveedor o cambia `MAP_TILE_URL`, `MAP_LABELS_URL` y `MAP_TILE_ATTRIBUTION` (el host se añade solo a la CSP).
+
+Copias de seguridad: los focos viven solo en el volumen `pg_data`. Una copia diaria basta:
+
+```bash
+docker compose exec -T postgres pg_dump -U firewatch -Fc firewatch > firewatch-$(date +%F).dump
+```
+
+`fire_predictions` se puede regenerar con `runner forecast`, pero `fire_events` no sin repetir el backfill (y FIRMS NRT solo guarda ~4 meses).
+
+## Atribución de datos
+
+FireWatch usa datos de NASA FIRMS (LANCE/EOSDIS), Copernicus EFFIS, Open-Meteo (CC BY 4.0), OpenStreetMap vía Nominatim (ODbL), los códigos de provincia del INE y los límites provinciales de click_that_hood (MIT). La página `/sources` detalla cada fuente, su licencia y cómo se usa. No es un sistema oficial de alerta: ante una emergencia, llama al 112.

@@ -6,6 +6,7 @@ from pathlib import Path
 from firewatch.services.provinces import (
     PROVINCES,
     PROVINCE_CODES,
+    first_known_province,
     normalize_province,
     province_name,
 )
@@ -138,3 +139,22 @@ def test_forecast_geojson_covers_the_same_52_provinces():
     assert codes == set(PROVINCES)
     assert all(feature["properties"]["province_name"] for feature in features)
     assert all(feature["geometry"]["type"] in {"Polygon", "MultiPolygon"} for feature in features)
+
+
+def test_nominatim_bilingual_and_community_names_map_to_one_province():
+    """Nominatim spells provinces differently from EFFIS; both must land on INE."""
+    assert normalize_province("Alacant / Alicante") == "03"
+    assert normalize_province("Castelló / Castellón") == "12"
+    assert normalize_province("València / Valencia") == "46"
+    assert normalize_province("Araba / Álava") == "01"
+    assert normalize_province("Asturias / Asturies") == "33"
+    assert normalize_province("Navarra - Nafarroa") == "31"
+    assert normalize_province("Comunidad de Madrid") == "28"
+    assert normalize_province("Región de Murcia") == "30"
+
+
+def test_first_known_province_skips_comarcas():
+    """Navarra: `state_district` is a merindad, the province only comes as state."""
+    assert first_known_province(None, "Iruñerria", "Iruñerria", "Navarra") == "31"
+    assert normalize_province("Ribera / Erribera") is None
+    assert first_known_province("Comarca inventada", None, "") is None

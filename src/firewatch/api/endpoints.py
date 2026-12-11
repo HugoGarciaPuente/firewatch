@@ -5,19 +5,45 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 import psycopg2
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Response,
+    status,
+)
 from psycopg2.extras import RealDictCursor
 
-from firewatch.api.auth import require_session
+from firewatch.api import db
+from firewatch.api.auth import require_session, require_session_or_api_key
+from firewatch.api.schemas import (
+    AppMeta,
+    DaySummary,
+    FireEvent,
+    FireStats,
+    Forecast,
+    IngestAccepted,
+    LocalityStats,
+    MapTiles,
+    ProvinceOption,
+)
 from firewatch.clients.firms import FirmsClient
 from firewatch.config import resolve_regions, settings
 from firewatch.services.ingestion import create_producer, run_ingestion
 from firewatch.services.provinces import PROVINCES
 
 logger = logging.getLogger(__name__)
+
+# Los tests sustituyen ``psycopg2.connect`` a través de este módulo; la referencia
+# se mantiene aunque la conexión se abra en ``api.db``.
+__all__ = ["router", "automation_router", "meta_router", "psycopg2"]
+
+RISK_LEVELS = ("low", "moderate", "high", "extreme")
 
 router = APIRouter(
     prefix="/fire",
@@ -27,9 +53,33 @@ router = APIRouter(
     dependencies=[Depends(require_session)],
 )
 
+# Automatización: acepta sesión o X-API-Key. Mismo prefijo, distinta guarda.
+automation_router = APIRouter(
+    prefix="/fire",
+    tags=["automation"],
+    dependencies=[Depends(require_session_or_api_key)],
+)
+
+meta_router = APIRouter(tags=["meta"], dependencies=[Depends(require_session)])
+
+
+@meta_router.get("/meta")
+def app_meta() -> AppMeta:
+    """Versión y configuración del mapa base que el frontend necesita al arrancar."""
+    return AppMeta(
+        name="FireWatch",
+        version=settings.APP_VERSION,
+        tiles=MapTiles(
+            url=settings.MAP_TILE_URL,
+            labels_url=settings.MAP_LABELS_URL or None,
+            attribution=settings.MAP_TILE_ATTRIBUTION,
+            max_zoom=settings.MAP_MAX_ZOOM,
+        ),
+    )
+
 
 def _parse_bbox(bbox: str) -> tuple[float, float, float, float]:
-    """Parsea 'sur,oeste,norte,este' a números de punto flotante."""
+    """Parsea y valida 'sur,oeste,norte,este' en grados WGS84."""
     try:
         south, west, north, east = (float(p) for p in bbox.split(","))
     except ValueError as exc:
@@ -37,6 +87,11 @@ def _parse_bbox(bbox: str) -> tuple[float, float, float, float]:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="bbox must be 'south,west,north,east'",
         ) from exc
+    if not (-90 <= south < north <= 90 and -180 <= west < east <= 180):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="bbox must satisfy -90 <= south < north <= 90 and -180 <= west < east <= 180",
+        )
     return south, west, north, east
 
 
@@ -53,94 +108,94 @@ def _parse_iso_date(value: Optional[str], field: str) -> Optional[str]:
         ) from exc
 
 
-@router.get("/events", response_model=List[dict])
+@router.get("/events")
 def list_fire_events(
-    bbox: Optional[str] = Query(
-        None, description="Caja delimitadora 'sur,oeste,norte,este'"
-    ),
-    risk_level: Optional[str] = Query(
-        None, description="Filtrar por nivel de riesgo: low, moderate, high, extreme"
-    ),
-    min_risk_score: Optional[float] = Query(
-        None, ge=0.0, le=1.0, description="Puntuación mínima de riesgo (0.0 a 1.0)"
-    ),
-    date: Optional[str] = Query(
-        None, description="Fecha de adquisición exacta AAAA-MM-DD"
-    ),
-    limit: int = Query(100, ge=1, le=1000),
-) -> List[dict]:
+    response: Response,
+    bbox: Annotated[
+        Optional[str], Query(description="Caja delimitadora 'sur,oeste,norte,este'")
+    ] = None,
+    risk_level: Annotated[
+        Optional[str],
+        Query(description="Filtrar por nivel de riesgo: low, moderate, high, extreme"),
+    ] = None,
+    min_risk_score: Annotated[
+        Optional[float],
+        Query(ge=0.0, le=1.0, description="Puntuación mínima de riesgo (0.0 a 1.0)"),
+    ] = None,
+    date: Annotated[
+        Optional[str], Query(description="Fecha de adquisición exacta AAAA-MM-DD")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+) -> List[FireEvent]:
     """
     Lista eventos de fuego almacenados en PostgreSQL/PostGIS, opcionalmente
     filtrados por caja delimitadora, nivel de riesgo, score mínimo y fecha concreta.
+
+    La cabecera ``X-Total-Count`` lleva el número de focos que cumplen el filtro
+    antes de aplicar ``limit``: sin ella, un día con más focos que el límite se
+    mostraba recortado sin que el dashboard pudiera saberlo.
     """
-    try:
-        conn = psycopg2.connect(settings.POSTGRES_DSN)
-    except psycopg2.OperationalError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database unavailable",
-        ) from exc
-
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            conditions = ["1=1"]
-            sql_params: List[Any] = []
-
-            if bbox:
-                south, west, north, east = _parse_bbox(bbox)
-                conditions.append("geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)")
-                sql_params.extend([west, south, east, north])
-
-            if risk_level:
-                conditions.append("LOWER(risk_level) = %s")
-                sql_params.append(risk_level.strip().lower())
-
-            if min_risk_score is not None:
-                conditions.append("risk_score >= %s")
-                sql_params.append(min_risk_score)
-
-            if date:
-                conditions.append("acq_date = %s")
-                sql_params.append(date)
-
-            sql_params.append(limit)
-
-            where_clause = " AND ".join(conditions)
-            cur.execute(
-                f"""
-                SELECT acq_date, latitude, longitude, brightness,
-                       scan, track, acquisition_date, updated_at,
-                       risk_level, risk_score, risk_factors, locality
-                FROM fire_events
-                WHERE {where_clause}
-                ORDER BY acq_date DESC, risk_score DESC, latitude, longitude
-                LIMIT %s
-                """,
-                tuple(sql_params),
+    day = _parse_iso_date(date, "date")
+    level = None
+    if risk_level:
+        level = risk_level.strip().lower()
+        if level not in RISK_LEVELS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"risk_level must be one of: {', '.join(RISK_LEVELS)}",
             )
-            return [dict(row) for row in cur.fetchall()]
-    finally:
-        conn.close()
+    envelope = _parse_bbox(bbox) if bbox else None
+
+    conditions = ["1=1"]
+    sql_params: List[Any] = []
+    if envelope:
+        south, west, north, east = envelope
+        conditions.append("geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)")
+        sql_params.extend([west, south, east, north])
+    if level:
+        conditions.append("LOWER(risk_level) = %s")
+        sql_params.append(level)
+    if min_risk_score is not None:
+        conditions.append("risk_score >= %s")
+        sql_params.append(min_risk_score)
+    if day:
+        conditions.append("acq_date = %s")
+        sql_params.append(day)
+    sql_params.append(limit)
+    where_clause = " AND ".join(conditions)
+
+    with db.connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            f"""
+            SELECT acq_date, latitude, longitude, brightness,
+                   scan, track, acquisition_date, updated_at,
+                   risk_level, risk_score, risk_factors, locality,
+                   COUNT(*) OVER () AS total_count
+            FROM fire_events
+            WHERE {where_clause}
+            ORDER BY acq_date DESC, risk_score DESC, latitude, longitude
+            LIMIT %s
+            """,
+            tuple(sql_params),
+        )
+        rows = [dict(row) for row in cur.fetchall()]
+
+    total = rows[0].pop("total_count") if rows else 0
+    for row in rows[1:]:
+        row.pop("total_count", None)
+    response.headers["X-Total-Count"] = str(total)
+    return [FireEvent(**row) for row in rows]
 
 
 @router.get("/dates")
-def list_available_dates() -> List[dict]:
+def list_available_dates() -> List[DaySummary]:
     """
     Devuelve cada fecha de adquisición almacenada en la base de datos con su desglose
     diario, ordenadas de más reciente a más antigua. Alimenta el selector del dashboard:
     cada entrada incluye totales y distribución de riesgo para que la interfaz muestre
     el contenido de cada día sin necesidad de descargar todos los eventos individuales.
     """
-    try:
-        conn = psycopg2.connect(settings.POSTGRES_DSN)
-    except psycopg2.OperationalError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database unavailable",
-        ) from exc
-
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+    with db.connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
                 SELECT acq_date,
@@ -169,21 +224,22 @@ def list_available_dates() -> List[dict]:
                 }
                 for row in cur.fetchall()
             ]
-    finally:
-        conn.close()
 
 
 @router.get("/forecast")
 def fire_forecast(
-    date: Optional[str] = Query(
-        None,
-        description="Día objetivo AAAA-MM-DD; por defecto, el último disponible",
-    ),
-    model: Optional[str] = Query(
-        None,
-        description="Modelo (por ejemplo hgb); por defecto, el último generado",
-    ),
-) -> dict:
+    date: Annotated[
+        Optional[str],
+        Query(description="Día objetivo AAAA-MM-DD; por defecto, el último disponible"),
+    ] = None,
+    model: Annotated[
+        Optional[str],
+        Query(
+            max_length=64,
+            description="Modelo (por ejemplo hgb); por defecto, el último generado",
+        ),
+    ] = None,
+) -> Forecast:
     """
     Devuelve el pronóstico provincial a 24 h almacenado en ``fire_predictions``.
 
@@ -195,50 +251,41 @@ def fire_forecast(
     """
     target = _parse_iso_date(date, "date")
 
-    try:
-        conn = psycopg2.connect(settings.POSTGRES_DSN)
-    except psycopg2.OperationalError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database unavailable",
-        ) from exc
+    with db.connection() as conn, conn.cursor() as cur:
+        try:
+            if target is None:
+                cur.execute("SELECT MAX(target_date) FROM fire_predictions")
+                latest = cur.fetchone()
+                if not latest or latest[0] is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="No forecast available",
+                    )
+                target = latest[0].isoformat()
 
-    try:
-        with conn.cursor() as cur:
-            try:
-                if target is None:
-                    cur.execute("SELECT MAX(target_date) FROM fire_predictions")
-                    latest = cur.fetchone()
-                    if not latest or latest[0] is None:
-                        raise HTTPException(
-                            status_code=status.HTTP_404_NOT_FOUND,
-                            detail="No forecast available",
-                        )
-                    target = latest[0].isoformat()
-
-                if model is None:
-                    cur.execute(
-                        """
+            if model is None:
+                cur.execute(
+                    """
                         SELECT model_name
                         FROM fire_predictions
                         WHERE target_date = %s
                         ORDER BY generated_at DESC, model_name
                         LIMIT 1
                         """,
-                        (target,),
+                    (target,),
+                )
+                model_row = cur.fetchone()
+                if model_row is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"No forecast available for {target}",
                     )
-                    model_row = cur.fetchone()
-                    if model_row is None:
-                        raise HTTPException(
-                            status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No forecast available for {target}",
-                        )
-                    model_name = model_row[0]
-                else:
-                    model_name = model
+                model_name = model_row[0]
+            else:
+                model_name = model
 
-                cur.execute(
-                    """
+            cur.execute(
+                """
                     SELECT province_code, province_name, probability,
                            probability_calibrated, model_version, weather_source,
                            generated_at
@@ -246,19 +293,17 @@ def fire_forecast(
                     WHERE target_date = %s AND model_name = %s
                     ORDER BY probability DESC, province_code
                     """,
-                    (target, model_name),
-                )
-                rows = cur.fetchall()
-            except psycopg2.errors.UndefinedTable as exc:
-                # La tabla la crea `runner forecast`, no la API. En una base
-                # recién levantada todavía no existe y eso es "sin pronóstico",
-                # no un fallo del servicio.
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="No forecast available",
-                ) from exc
-    finally:
-        conn.close()
+                (target, model_name),
+            )
+            rows = cur.fetchall()
+        except psycopg2.errors.UndefinedTable as exc:
+            # La tabla la crea `runner forecast`, no la API. En una base
+            # recién levantada todavía no existe y eso es "sin pronóstico",
+            # no un fallo del servicio.
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No forecast available",
+            ) from exc
 
     if not rows:
         raise HTTPException(
@@ -281,19 +326,21 @@ def fire_forecast(
         )
 
     first = rows[0]
-    return {
-        "target_date": target,
-        "model_name": model_name,
-        "model_version": first[4],
-        "weather_source": first[5],
-        "generated_at": first[6].isoformat() if first[6] else None,
-        "count": len(provinces),
-        "provinces": provinces,
-    }
+    return Forecast(
+        target_date=target,
+        model_name=model_name,
+        model_version=first[4],
+        weather_source=first[5],
+        generated_at=first[6].isoformat() if first[6] else None,
+        count=len(provinces),
+        provinces=provinces,
+    )
 
 
 @router.get("/stats")
-def fire_stats(date: Optional[str] = Query(None, description="Día exacto AAAA-MM-DD")) -> dict:
+def fire_stats(
+    date: Annotated[Optional[str], Query(description="Día exacto AAAA-MM-DD")] = None,
+) -> FireStats:
     """
     Devuelve totales y distribución de riesgo de los eventos de fuego almacenados.
 
@@ -301,14 +348,8 @@ def fire_stats(date: Optional[str] = Query(None, description="Día exacto AAAA-M
     adquisición, de modo que los KPIs del dashboard sigan el día seleccionado en vez
     del archivo histórico completo.
     """
-    try:
-        conn = psycopg2.connect(settings.POSTGRES_DSN)
-    except psycopg2.OperationalError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database unavailable",
-        ) from exc
-    try:
+    date = _parse_iso_date(date, "date")
+    with db.connection() as conn:
         with conn.cursor() as cur:
             conditions = "WHERE acq_date = %s" if date else ""
             sql_params = (date,) if date else ()
@@ -345,24 +386,23 @@ def fire_stats(date: Optional[str] = Query(None, description="Día exacto AAAA-M
             "scope": date or "all",
             "by_risk_level": by_level,
         }
-    finally:
-        conn.close()
 
 
 @router.get("/locality-stats")
 def locality_stats(
-    date: Optional[str] = Query(None, description="Día exacto AAAA-MM-DD"),
-    start_date: Optional[str] = Query(
-        None, description="Primer día del intervalo (AAAA-MM-DD), inclusive"
-    ),
-    end_date: Optional[str] = Query(
-        None, description="Último día del intervalo (AAAA-MM-DD), inclusive"
-    ),
-    province: Optional[str] = Query(
-        None, description="Provincia, departamento o distrito exacto"
-    ),
-    limit: int = Query(15, ge=1, le=100),
-) -> dict:
+    date: Annotated[Optional[str], Query(description="Día exacto AAAA-MM-DD")] = None,
+    start_date: Annotated[
+        Optional[str], Query(description="Primer día del intervalo (AAAA-MM-DD), inclusive")
+    ] = None,
+    end_date: Annotated[
+        Optional[str], Query(description="Último día del intervalo (AAAA-MM-DD), inclusive")
+    ] = None,
+    province: Annotated[
+        Optional[str],
+        Query(max_length=120, description="Provincia, departamento o distrito exacto"),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 15,
+) -> LocalityStats:
     """
     Agrega los focos por provincia y municipio para la sección de estadísticas.
 
@@ -390,15 +430,7 @@ def locality_stats(
             detail="start_date must be earlier than or equal to end_date",
         )
 
-    try:
-        conn = psycopg2.connect(settings.POSTGRES_DSN)
-    except psycopg2.OperationalError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database unavailable",
-        ) from exc
-
-    try:
+    with db.connection() as conn:
         with conn.cursor() as cur:
             conditions: List[str] = []
             params: List[Any] = []
@@ -591,12 +623,10 @@ def locality_stats(
                 for row in daily_rows
             ],
         }
-    finally:
-        conn.close()
 
 
-@router.get("/provinces", response_model=List[dict])
-def list_provinces() -> List[dict]:
+@router.get("/provinces")
+def list_provinces() -> List[ProvinceOption]:
     """
     Lista las provincias con al menos un foco localizado.
 
@@ -605,18 +635,9 @@ def list_provinces() -> List[dict]:
     geocodificado no está en ``FIREWATCH_COUNTRY_CODES``, y ``purge-out-of-scope``
     limpia los que se guardaron antes de existir ese filtro.
     """
-    try:
-        conn = psycopg2.connect(settings.POSTGRES_DSN)
-    except psycopg2.OperationalError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database unavailable",
-        ) from exc
-
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
+    with db.connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
                 SELECT locality->>'province' AS province,
                        COALESCE(locality->>'community', '') AS community,
                        COALESCE(locality->>'country', '') AS country,
@@ -627,10 +648,8 @@ def list_provinces() -> List[dict]:
                 GROUP BY 1, 2, 3
                 ORDER BY province;
                 """
-            )
-            rows = cur.fetchall()
-    finally:
-        conn.close()
+        )
+        rows = cur.fetchall()
 
     return [
         {
@@ -643,12 +662,16 @@ def list_provinces() -> List[dict]:
     ]
 
 
-@router.post("/ingest", status_code=status.HTTP_202_ACCEPTED)
+@automation_router.post("/ingest", status_code=status.HTTP_202_ACCEPTED)
 def trigger_ingest(
     background: BackgroundTasks,
-    bbox: Optional[str] = None,
-    date: Optional[str] = None,
-) -> dict:
+    bbox: Annotated[
+        Optional[str], Query(description="Caja 'sur,oeste,norte,este'; por defecto, las regiones")
+    ] = None,
+    date: Annotated[
+        Optional[str], Query(description="Día AAAA-MM-DD; por defecto, hoy")
+    ] = None,
+) -> IngestAccepted:
     """
     Planifica una ejecución de ingesta de FIRMS y responde inmediatamente.
 
@@ -663,6 +686,9 @@ def trigger_ingest(
     ``/api/v1/fire/stats``: una vez el procesador consuma los registros publicados, los
     conteos del día aumentan.
     """
+    date = _parse_iso_date(date, "date")
+    if bbox:
+        _parse_bbox(bbox)
     regions = resolve_regions(bbox, None)
 
     # `resolve_regions` lanza excepción ante un nombre de región desconocido. Validar aquí

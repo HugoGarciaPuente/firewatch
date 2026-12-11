@@ -13,11 +13,14 @@ from typing import Optional
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from firewatch.api.auth import (
+    SESSION_COOKIE,
     clear_session_cookie,
     issue_session,
     require_api_key,
+    revoke_session,
     set_session_cookie,
     verify_session,
 )
@@ -29,6 +32,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["auth"])
 
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
+
+
+class LoginResult(BaseModel):
+    status: str
+    expires_in: int
+
+
+class LogoutResult(BaseModel):
+    status: str
+
+
+class SessionState(BaseModel):
+    authenticated: bool
 
 
 def enforce_login_limit(request: Request) -> str:
@@ -49,7 +65,7 @@ def login(
     address: str = Depends(enforce_login_limit),
     response: Response = None,
     x_api_key: str = Depends(require_api_key),
-) -> dict:
+) -> LoginResult:
     """
     Intercambia la clave de API por una cookie de sesión.
 
@@ -58,22 +74,31 @@ def login(
     """
     set_session_cookie(response, issue_session())
     logger.info("Session issued for %s", address)
-    return {"status": "authenticated", "expires_in": settings.SESSION_MAX_AGE}
+    return LoginResult(status="authenticated", expires_in=settings.SESSION_MAX_AGE)
 
 
 @router.post("/auth/logout")
-def logout(response: Response) -> dict:
-    """Elimina la cookie de sesión. Es seguro invocarlo sin una sesión activa."""
+def logout(
+    request: Request,
+    response: Response,
+) -> LogoutResult:
+    """
+    Cierra la sesión en el servidor y borra la cookie. Seguro sin sesión activa.
+
+    Borrar solo la cookie dejaba válida cualquier copia del token (otra pestaña,
+    un equipo compartido, una cookie robada) hasta su expiración.
+    """
+    revoke_session(request.cookies.get(SESSION_COOKIE))
     clear_session_cookie(response)
-    return {"status": "signed-out"}
+    return LogoutResult(status="signed-out")
 
 
 @router.get("/auth/session")
 def session_status(
     firewatch_session: Optional[str] = Cookie(default=None),
-) -> dict:
+) -> SessionState:
     """Endpoint ligero que consulta el dashboard para decidir si mostrar el formulario de login."""
-    return {"authenticated": verify_session(firewatch_session)}
+    return SessionState(authenticated=verify_session(firewatch_session))
 
 
 @router.get("/login", include_in_schema=False)
@@ -82,4 +107,4 @@ def login_page():
     login_html = STATIC_DIR / "login.html"
     if not login_html.exists():
         raise HTTPException(status_code=404, detail="Login page not found")
-    return FileResponse(login_html)
+    return FileResponse(login_html, headers={"Cache-Control": "no-cache"})

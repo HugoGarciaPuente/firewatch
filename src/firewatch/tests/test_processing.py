@@ -9,6 +9,7 @@ from firewatch.services.processing import (
     OutOfScope,
     _ensure_table,
     consume_and_process,
+    normalize_stored_provinces,
     purge_out_of_scope,
     record_to_row,
     upsert_record,
@@ -639,3 +640,31 @@ def test_consumer_batches_fit_inside_the_poll_interval(monkeypatch):
     assert captured["enable_auto_commit"] is False
     batch_seconds = captured["max_poll_records"] * settings.GEOCODE_MIN_INTERVAL
     assert batch_seconds < captured["max_poll_interval_ms"] / 1000
+
+
+def test_normalize_stored_provinces_renames_only_unknown_spellings():
+    rows = [
+        ("Iruñerria", "Navarra", "", 45),
+        ("Comunidad de Madrid", "Comunidad de Madrid", "", 10),
+        ("Cáceres", "Extremadura", "10", 7),  # already canonical: untouched
+        ("Ribera Inventada", "", "", 3),  # unknown: left for a human to see
+    ]
+    conn = _PurgeConn(rows=rows)
+
+    changed = normalize_stored_provinces(conn)
+
+    assert changed == 55
+    assert conn.commits == 1
+    updates = [params for sql, params in conn.log if sql.lstrip().startswith("UPDATE")]
+    assert updates == [
+        ("Navarra", "31", "Iruñerria", "Navarra", ""),
+        ("Madrid", "28", "Comunidad de Madrid", "Comunidad de Madrid", ""),
+    ]
+
+
+def test_normalize_stored_provinces_dry_run_writes_nothing():
+    conn = _PurgeConn(rows=[("Iruñerria", "Navarra", "", 45)])
+
+    assert normalize_stored_provinces(conn, dry_run=True) == 45
+    assert conn.commits == 0
+    assert not any(sql.lstrip().startswith("UPDATE") for sql, _ in conn.log)

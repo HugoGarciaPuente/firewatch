@@ -2,47 +2,22 @@
  * Mapa provincial del pronóstico a 24 h.
  *
  * Consume GET /api/v1/fire/forecast y el GeoJSON administrativo de las 52
- * provincias. El color representa la probabilidad calibrada; la lista ordena
- * por score crudo, que es el que mejor rankea. Los polígonos son límites
- * administrativos, nunca perímetros de incendio.
+ * provincias (/static/data/spain-provinces.geojson). El color representa la
+ * probabilidad calibrada; la lista ordena por score crudo, que es el que mejor
+ * rankea. Los polígonos son límites administrativos, nunca perímetros de incendio.
  */
 
+// Escala secuencial fría -> cálida. Debe coincidir con .scale-bar en style.css.
 const FORECAST_COLOR_STOPS = [
-  { p: 0.0, rgb: [30, 64, 175] },
-  { p: 0.02, rgb: [8, 145, 178] },
-  { p: 0.05, rgb: [245, 158, 11] },
-  { p: 0.1, rgb: [249, 115, 22] },
-  { p: 0.15, rgb: [239, 68, 68] },
-  { p: 0.2, rgb: [153, 27, 27] },
+  { p: 0.0, rgb: [46, 74, 110] },
+  { p: 0.02, rgb: [52, 128, 150] },
+  { p: 0.05, rgb: [226, 192, 68] },
+  { p: 0.1, rgb: [238, 139, 44] },
+  { p: 0.15, rgb: [224, 74, 58] },
+  { p: 0.2, rgb: [140, 30, 30] },
 ];
 
-const NO_DATA_COLOR = '#374151';
-
-function escapeHtml(value) {
-  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[ch]);
-}
-
-function formatPercent(value) {
-  const probability = Number(value);
-  if (!Number.isFinite(probability) || probability <= 0) return '0.0%';
-  const percent = probability * 100;
-  if (percent < 0.1) return '<0.1%';
-  return `${percent.toFixed(1)}%`;
-}
-
-function formatTargetDate(iso) {
-  const [year, month, day] = iso.split('-').map(Number);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  const weekdays = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
-  const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
-  return `${weekdays[date.getUTCDay()]} ${day} ${months[month - 1]} ${year}`;
-}
+const NO_DATA_COLOR = '#2d3d47';
 
 function colorForProbability(value) {
   const probability = Number(value);
@@ -53,7 +28,6 @@ function colorForProbability(value) {
   if (probability >= stops[stops.length - 1].p) {
     return `rgb(${stops[stops.length - 1].rgb.join(',')})`;
   }
-
   for (let index = 1; index < stops.length; index += 1) {
     const previous = stops[index - 1];
     const next = stops[index];
@@ -68,18 +42,6 @@ function colorForProbability(value) {
   return `rgb(${stops[stops.length - 1].rgb.join(',')})`;
 }
 
-async function fetchJson(url, accept = 'application/json') {
-  const response = await fetch(url, { headers: { Accept: accept } });
-  if (response.status === 401) {
-    location.replace('/login');
-    throw new Error('No autenticado');
-  }
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
-  }
-  return response.json();
-}
-
 class ForecastPage {
   constructor() {
     this.map = null;
@@ -91,51 +53,22 @@ class ForecastPage {
   }
 
   async init() {
-    this.bindEvents();
     this.initMap();
     await Promise.all([this.loadProvinces(), this.loadForecast()]);
     this.applyForecast();
   }
 
-  bindEvents() {
-    document.getElementById('btn-refresh-forecast').addEventListener('click', () => this.refresh());
-    document.getElementById('btn-logout').addEventListener('click', async () => {
-      await fetch('/auth/logout', { method: 'POST' });
-      location.replace('/login');
-    });
-
-    document.querySelectorAll('.preset-regions .btn-chip').forEach((button) => {
-      button.addEventListener('click', () => {
-        document.querySelectorAll('.preset-regions .btn-chip').forEach((item) => {
-          item.classList.remove('active');
-        });
-        button.classList.add('active');
-        const [south, west, north, east] = button.dataset.bbox.split(',').map(Number);
-        this.map.fitBounds([[south, west], [north, east]], { padding: [20, 20] });
-      });
-    });
-  }
-
   initMap() {
-    this.map = L.map('forecast-map', {
-      center: [39.8, -3.8],
-      zoom: 6,
-      zoomControl: true,
-    });
-
-    L.tileLayer('https://tiles.stadiamaps.com/tiles/alidade_smooth_dark/{z}/{x}/{y}{r}.png', {
-      attribution:
-        '&copy; <a href="https://stadiamaps.com/">Stadia Maps</a> &copy; <a href="https://openmaptiles.org/">OpenMapTiles</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-      maxZoom: 19,
-    }).addTo(this.map);
-
-    this.map.fitBounds([[35.9, -9.6], [43.9, 3.6]], { padding: [20, 20] });
+    this.map = FW.createMap('forecast-map', { preferCanvas: false });
+    this.map.fitBounds([[35.9, -9.6], [43.9, 3.6]], { padding: [16, 16] });
+    FW.addBaseLayer(this.map).catch((error) => console.error(error));
+    FW.bindRegionPresets(this.map, '.map-panel [data-bbox]');
   }
 
   async loadProvinces() {
     const status = document.getElementById('forecast-map-status');
     try {
-      const geojson = await fetchJson('/static/data/spain-provinces.geojson', 'application/geo+json');
+      const geojson = await FW.getJson('/static/data/spain-provinces.geojson');
       this.provinceLayer = L.geoJSON(geojson, {
         style: (feature) => this.styleFor(feature),
         onEachFeature: (feature, layer) => {
@@ -148,18 +81,19 @@ class ForecastPage {
           });
           layer.on({
             mouseover: () => {
-              layer.setStyle({ weight: 2.5, color: '#ffffff', fillOpacity: 0.9 });
+              layer.setStyle({ weight: 2.5, color: '#e4eaec' });
               layer.bringToFront();
             },
             mouseout: () => {
               layer.setStyle(this.styleFor(feature, this.selectedCode === code));
             },
-            click: () => this.selectProvince(code),
+            click: () => this.selectProvince(code, { scroll: true }),
           });
         },
       }).addTo(this.map);
       status.hidden = true;
     } catch (error) {
+      status.hidden = false;
       status.textContent = `No se pudieron cargar los límites provinciales: ${error.message}`;
       console.error(error);
     }
@@ -168,46 +102,32 @@ class ForecastPage {
   async loadForecast() {
     const meta = document.getElementById('forecast-meta');
     const list = document.getElementById('forecast-list');
-    const summary = document.getElementById('forecast-summary');
-    meta.textContent = 'Cargando pronóstico...';
-    list.innerHTML = '<div class="loading-placeholder">Consultando modelo...</div>';
-    summary.innerHTML = '';
 
     try {
-      const response = await fetch('/api/v1/fire/forecast', {
-        headers: { Accept: 'application/json' },
-      });
-      if (response.status === 401) {
-        location.replace('/login');
-        throw new Error('No autenticado');
-      }
-      if (response.status === 404) {
-        this.forecast = null;
-        this.forecastByCode.clear();
-        meta.textContent = 'Sin pronóstico disponible. Ejecuta runner forecast.';
-        list.innerHTML =
-          '<div class="loading-placeholder">Todavía no hay pronóstico guardado.</div>';
-        return;
-      }
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-
-      this.forecast = await response.json();
+      this.forecast = await FW.getJson('/api/v1/fire/forecast');
       this.forecastByCode = new Map(
         this.forecast.provinces.map((province) => [province.province_code, province])
       );
-      meta.textContent =
-        `${formatTargetDate(this.forecast.target_date)} · ` +
-        `${this.forecast.count} provincias · modelo ` +
-        `${this.forecast.model_name}-${this.forecast.model_version}`;
+      const generated = this.forecast.generated_at
+        ? new Intl.DateTimeFormat('es-ES', {
+          day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+        }).format(new Date(this.forecast.generated_at))
+        : null;
+      meta.innerHTML = `
+        <strong>${FW.escapeHtml(FW.capitalize(FW.formatDay(this.forecast.target_date, 'longYear')))}</strong>
+        Día objetivo (UTC)${generated ? ` · calculado el ${FW.escapeHtml(generated)}` : ''}`;
     } catch (error) {
       this.forecast = null;
       this.forecastByCode.clear();
-      meta.textContent = 'Pronóstico no disponible';
-      list.innerHTML =
-        `<div class="loading-placeholder" style="color:#ef4444;">` +
-        `Error al cargar el pronóstico: ${escapeHtml(error.message)}</div>`;
+      if (error.status === 404) {
+        meta.innerHTML = '<strong>Sin pronóstico</strong>';
+        list.innerHTML =
+          '<div class="placeholder">Todavía no hay pronóstico guardado. El servicio <code>forecast</code> lo calcula cada 3 horas; también puedes lanzar <code>python -m firewatch.runner forecast</code>.</div>';
+      } else {
+        meta.innerHTML = '<strong>Pronóstico no disponible</strong>';
+        list.innerHTML =
+          `<div class="placeholder error">No se pudo cargar el pronóstico: ${FW.escapeHtml(error.message)}. Prueba a recargar la página.</div>`;
+      }
     }
   }
 
@@ -223,25 +143,13 @@ class ForecastPage {
     this.renderList();
   }
 
-  async refresh() {
-    const button = document.getElementById('btn-refresh-forecast');
-    button.disabled = true;
-    try {
-      if (!this.provinceLayer) await this.loadProvinces();
-      await this.loadForecast();
-      this.applyForecast();
-    } finally {
-      button.disabled = false;
-    }
-  }
-
   styleFor(feature, selected = false) {
     const record = this.forecastByCode.get(feature.properties.province_code);
     const probability = record ? Number(record.probability_calibrated || 0) : null;
     return {
       fillColor: probability == null ? NO_DATA_COLOR : colorForProbability(probability),
-      fillOpacity: probability == null ? 0.22 : (selected ? 0.92 : 0.72),
-      color: selected ? '#ffffff' : 'rgba(255,255,255,0.42)',
+      fillOpacity: probability == null ? 0.35 : (selected ? 0.9 : 0.72),
+      color: selected ? '#e4eaec' : 'rgba(20, 28, 33, 0.85)',
       weight: selected ? 2.5 : 1,
       opacity: 1,
     };
@@ -249,18 +157,16 @@ class ForecastPage {
 
   tooltipFor(feature) {
     const record = this.forecastByCode.get(feature.properties.province_code);
-    const name = escapeHtml(record?.province_name || feature.properties.province_name);
+    const name = FW.escapeHtml(record?.province_name || feature.properties.province_name);
     if (!record) {
       return `<strong>${name}</strong><br><span class="forecast-tooltip-muted">Sin pronóstico</span>`;
     }
     const calibrated = Number(record.probability_calibrated || 0);
-    const raw = Number(record.probability || 0);
     return `
       <strong>${name}</strong><br>
-      <span class="forecast-tooltip-prob" style="color:${colorForProbability(calibrated)}">${formatPercent(calibrated)}</span>
-      <span class="forecast-tooltip-muted">calibrada</span><br>
-      <span class="forecast-tooltip-muted">raw ${raw.toFixed(4)}</span>
-    `;
+      <span class="forecast-tooltip-prob">${FW.percent(calibrated)}</span>
+      <span class="forecast-tooltip-muted">de probabilidad</span><br>
+      <span class="forecast-tooltip-muted">Score del modelo ${Number(record.probability || 0).toFixed(4)}</span>`;
   }
 
   renderSummary() {
@@ -270,44 +176,26 @@ class ForecastPage {
       return;
     }
 
-    const values = this.forecast.provinces.map((province) => (
-      Number(province.probability_calibrated || 0)
-    ));
-    const maximum = Math.max(...values);
+    const values = this.forecast.provinces.map((p) => Number(p.probability_calibrated || 0));
     const mean = values.reduce((total, value) => total + value, 0) / values.length;
     const top = this.forecast.provinces.reduce((best, province) => (
       Number(province.probability_calibrated || 0) > Number(best.probability_calibrated || 0)
         ? province
         : best
     ));
+    const above10 = values.filter((value) => value >= 0.1).length;
 
     summary.innerHTML = `
-      <div class="forecast-kpi">
-        <span class="forecast-kpi-label">Máxima</span>
-        <span class="forecast-kpi-value">${formatPercent(maximum)}</span>
-        <span class="forecast-kpi-hint">${escapeHtml(top.province_name)}</span>
-      </div>
-      <div class="forecast-kpi">
-        <span class="forecast-kpi-label">Media</span>
-        <span class="forecast-kpi-value">${formatPercent(mean)}</span>
-        <span class="forecast-kpi-hint">entre provincias</span>
-      </div>
-      <div class="forecast-kpi">
-        <span class="forecast-kpi-label">Provincias</span>
-        <span class="forecast-kpi-value">${this.forecast.count}</span>
-        <span class="forecast-kpi-hint">con pronóstico</span>
-      </div>
-    `;
+      <div><dt>Máxima</dt><dd>${FW.percent(top.probability_calibrated)}</dd><small>${FW.escapeHtml(top.province_name)}</small></div>
+      <div><dt>Media</dt><dd>${FW.percent(mean)}</dd><small>${this.forecast.count} provincias</small></div>
+      <div><dt>≥ 10&nbsp;%</dt><dd>${above10}</dd><small>provincias</small></div>`;
   }
 
   renderList() {
     const list = document.getElementById('forecast-list');
-    if (!this.forecast || !this.forecast.provinces.length) {
-      list.innerHTML = '<div class="loading-placeholder">Sin pronóstico disponible.</div>';
-      return;
-    }
+    if (!this.forecast || !this.forecast.provinces.length) return;
 
-    list.innerHTML = '';
+    const fragment = document.createDocumentFragment();
     this.forecast.provinces.forEach((province, index) => {
       const calibrated = Number(province.probability_calibrated || 0);
       const raw = Number(province.probability || 0);
@@ -315,29 +203,26 @@ class ForecastPage {
       row.type = 'button';
       row.className = 'forecast-row';
       row.dataset.code = province.province_code;
-      row.title = `Score crudo ${raw.toFixed(4)}`;
       row.setAttribute(
         'aria-label',
-        `${province.province_name}: ${formatPercent(calibrated)} calibrada`
+        `${index + 1}. ${province.province_name}: ${FW.percent(calibrated)} de probabilidad`
       );
       row.innerHTML = `
         <span class="forecast-rank">${index + 1}</span>
         <span class="forecast-place">
           <span class="forecast-province">
             <span class="forecast-swatch" style="background:${colorForProbability(calibrated)}"></span>
-            ${escapeHtml(province.province_name)}
+            ${FW.escapeHtml(province.province_name)}
           </span>
-          <span class="forecast-raw">raw ${raw.toFixed(4)}</span>
+          <span class="forecast-raw">${raw.toFixed(4)}</span>
         </span>
-        <span class="forecast-prob">${formatPercent(calibrated)}</span>
-      `;
+        <span class="forecast-prob">${FW.percent(calibrated)}</span>`;
       row.addEventListener('click', () => this.focusProvince(province.province_code));
-      list.appendChild(row);
+      fragment.appendChild(row);
     });
+    list.replaceChildren(fragment);
 
-    if (this.selectedCode) {
-      this.highlightRow(this.selectedCode);
-    }
+    if (this.selectedCode) this.highlightRow(this.selectedCode, false);
   }
 
   focusProvince(code) {
@@ -348,10 +233,9 @@ class ForecastPage {
     this.selectProvince(code);
   }
 
-  selectProvince(code) {
+  selectProvince(code, { scroll = false } = {}) {
     this.selectedCode = code;
-    this.highlightRow(code);
-
+    this.highlightRow(code, scroll);
     if (!this.provinceLayer) return;
     this.provinceLayer.eachLayer((layer) => {
       const featureCode = layer.feature.properties.province_code;
@@ -363,20 +247,27 @@ class ForecastPage {
     });
   }
 
-  highlightRow(code) {
+  highlightRow(code, scroll) {
     document.querySelectorAll('.forecast-row').forEach((row) => {
       const selected = row.dataset.code === code;
       row.classList.toggle('selected', selected);
-      if (selected) row.scrollIntoView({ block: 'nearest' });
+      if (selected) {
+        row.setAttribute('aria-current', 'true');
+        if (scroll) row.scrollIntoView({ block: 'nearest' });
+      } else {
+        row.removeAttribute('aria-current');
+      }
     });
   }
 }
 
-new ForecastPage().init().catch((error) => {
-  const status = document.getElementById('forecast-map-status');
-  if (status) {
-    status.hidden = false;
-    status.textContent = `Error al cargar el pronóstico: ${error.message}`;
-  }
-  console.error(error);
+document.addEventListener('DOMContentLoaded', () => {
+  new ForecastPage().init().catch((error) => {
+    const status = document.getElementById('forecast-map-status');
+    if (status) {
+      status.hidden = false;
+      status.textContent = `Error al cargar el pronóstico: ${error.message}`;
+    }
+    console.error(error);
+  });
 });

@@ -16,6 +16,8 @@ from typing import DefaultDict, Tuple
 
 from fastapi import HTTPException, Request, status
 
+from firewatch.api.auth import client_address as _client_address
+
 # Política por defecto: 5 intentos de login por minuto por cliente. Suficiente para que un
 # usuario que se equivoque al teclear no quede bloqueado, y suficientemente restrictivo
 # para impedir ataques de fuerza bruta sobre claves de longitud adecuada.
@@ -41,14 +43,11 @@ class RateLimiter:
         """
         Resuelve la dirección del emisor de la petición.
 
-        Detrás de un proxy inverso, ``request.client.host`` representa al proxy. Con
-        ``--proxy-headers`` en uvicorn, ``X-Forwarded-For`` contiene la IP real del cliente.
+        Nunca lee ``X-Forwarded-For`` directamente: un atacante la rellena con un
+        valor distinto en cada intento y estrena cubo cada vez. Detrás de un proxy
+        de confianza, uvicorn ya ha puesto la IP real en ``request.client.host``.
         """
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            # La primera entrada a la izquierda es el cliente original; el resto son proxies.
-            return forwarded.split(",")[0].strip()
-        return request.client.host if request.client else "unknown"
+        return _client_address(request)
 
     def check(self, key: str) -> Tuple[bool, int, float]:
         """

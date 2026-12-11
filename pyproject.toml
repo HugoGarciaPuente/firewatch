@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "firewatch"
-version = "0.2.0"
+version = "1.0.0"
 description = "Wildfire early warning system: NASA FIRMS -> Kafka -> PostgreSQL/PostGIS -> FastAPI"
 requires-python = ">=3.11"
 # Pinned exactly: a container built from this must not drift between builds.
@@ -40,7 +40,7 @@ firewatch = "firewatch.runner:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-firewatch = ["static/*", "fixtures/*"]
+firewatch = ["static/**/*", "public/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["src/firewatch/tests"]

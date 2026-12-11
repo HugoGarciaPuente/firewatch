@@ -19,6 +19,7 @@ from kafka import KafkaConsumer
 from kafka.structs import OffsetAndMetadata, TopicPartition
 
 from firewatch.config import country_in_scope, settings, tracked_country_codes
+from firewatch.services.provinces import PROVINCES, first_known_province
 from firewatch.services.risk import score_event
 
 logger = logging.getLogger(__name__)
@@ -361,6 +362,60 @@ def purge_out_of_scope(conn, dry_run: bool = False) -> int:
         removed = len(cur.fetchall())
     conn.commit()
     return removed
+
+
+def normalize_stored_provinces(conn, dry_run: bool = False) -> int:
+    """
+    Reescribe ``locality.province`` de los focos españoles con el nombre INE.
+
+    Las filas geocodificadas antes de resolver la provincia contra el catálogo
+    guardan el texto crudo de Nominatim: ``Alacant / Alicante``, ``Comunidad de
+    Madrid`` o, en Navarra, la merindad (``Iruñerria``). Las estadísticas
+    agrupan por ese texto, así que una provincia aparecía repartida en varias.
+
+    Trabaja por pares distintos ``(province, community)`` y no fila a fila: hay
+    unas decenas de pares frente a miles de focos. Es idempotente; las filas que
+    el catálogo no reconoce se dejan como están. Devuelve las filas cambiadas
+    (o las que cambiarían, con ``dry_run``).
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT locality->>'province', locality->>'community',
+                   COALESCE(locality->>'province_code', ''), COUNT(*)
+            FROM fire_events
+            WHERE LOWER(locality->>'country_code') = 'es'
+            GROUP BY 1, 2, 3
+            """
+        )
+        pairs = cur.fetchall()
+
+        changed = 0
+        for province, community, stored_code, count in pairs:
+            code = first_known_province(province, community)
+            if not code:
+                continue
+            name = PROVINCES[code].name
+            if province == name and stored_code == code:
+                continue
+            changed += int(count)
+            if dry_run:
+                continue
+            cur.execute(
+                """
+                UPDATE fire_events
+                SET locality = locality || jsonb_build_object(
+                    'province', %s::text, 'province_code', %s::text)
+                WHERE LOWER(locality->>'country_code') = 'es'
+                  AND locality->>'province' IS NOT DISTINCT FROM %s
+                  AND locality->>'community' IS NOT DISTINCT FROM %s
+                  AND COALESCE(locality->>'province_code', '') = %s
+                """,
+                (name, code, province, community, stored_code),
+            )
+    if not dry_run:
+        conn.commit()
+    return changed
 
 
 def consume_and_process(

@@ -1,9 +1,23 @@
+import logging
 import os
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from urllib.parse import urlsplit
+
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # Carga el archivo .env desde la raíz del proyecto (src/firewatch/config.py -> subir 2 niveles)
 load_dotenv(dotenv_path=Path(__file__).resolve().parents[2] / ".env")
+
+
+def _package_version() -> str:
+    """Versión instalada del paquete: una sola fuente de verdad (pyproject.toml)."""
+    try:
+        return version("firewatch")
+    except PackageNotFoundError:  # ejecutado desde el árbol sin instalar
+        return "0.0.0+local"
 
 
 class Settings:
@@ -23,9 +37,11 @@ class Settings:
     # Secreto: registrarse en https://firms.modaps.eosdis.nasa.gov/api/area/
     NASA_FIRMS_API_KEY: str = os.getenv("NASA_FIRMS_API_KEY", "")
     # Producto de FIRMS. Cada uno cubre una ventana distinta: el NRT solo llega
-    # ~4 meses atrás y el SP (producto estándar) tarda meses en procesarse. Para
-    # junio hace falta VIIRS_SNPP_SP; desde julio, VIIRS_SNPP_NRT.
-    NASA_FIRMS_SOURCE: str = os.getenv("NASA_FIRMS_SOURCE", "VIIRS_SNPP_NRT")
+    # ~4 meses atrás y el SP (producto estándar) tarda meses en procesarse.
+    # VIIRS_SNPP_NRT dejó de publicarse el 2026-11-02 (Suomi-NPP); NOAA-20 lleva
+    # el mismo sensor VIIRS y sigue al día. `runner daily` comprueba la
+    # disponibilidad y falla si el producto configurado deja de actualizarse.
+    NASA_FIRMS_SOURCE: str = os.getenv("NASA_FIRMS_SOURCE", "VIIRS_NOAA20_NRT")
 
     # EFFIS / etiquetas de incendios confirmados.
     # FIRMS detecta anomalías térmicas, no incendios confirmados. EFFIS publica
@@ -104,7 +120,7 @@ class Settings:
     # La política de uso de Nominatim exige identificar el cliente y limita a
     # 1 petición/segundo. Un User-Agent honrado es un requisito, no una cortesía.
     NOMINATIM_USER_AGENT: str = os.getenv(
-        "NOMINATIM_USER_AGENT", "FireWatch/0.2 (university practice project)"
+        "NOMINATIM_USER_AGENT", "FireWatch/1.0 (university practice project)"
     )
     # Segundos mínimos entre peticiones. 1.1 da margen sobre el límite de 1/s.
     GEOCODE_MIN_INTERVAL: float = float(os.getenv("GEOCODE_MIN_INTERVAL", "1.1"))
@@ -123,8 +139,33 @@ class Settings:
 
     # Aplicación
     APP_NAME: str = os.getenv("APP_NAME", "firewatch")
-    APP_VERSION: str = os.getenv("APP_VERSION", "0.2.0")
+    # Sale de los metadatos del paquete, no del entorno: un APP_VERSION olvidado
+    # en un .env antiguo hacía que la API anunciara una versión que no era.
+    APP_VERSION: str = _package_version()
     APP_ENV: str = os.getenv("APP_ENV", "development")  # development | production
+
+    # Mapa base de Leaflet. Por defecto, el lienzo gris oscuro de Esri, que no
+    # exige clave ni registro de dominio. Stadia (el proveedor anterior) solo
+    # responde sin clave en localhost y CARTO pide ya una clave: con cualquiera de
+    # los dos, un despliegue público mostraba el mapa vacío. Los hosts de estas
+    # URLs se añaden a la CSP (img-src), así que cambiar de proveedor no exige
+    # tocar código. MAP_LABELS_URL es opcional (capa de topónimos encima).
+    MAP_TILE_URL: str = os.getenv(
+        "MAP_TILE_URL",
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
+        "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+    )
+    MAP_LABELS_URL: str = os.getenv(
+        "MAP_LABELS_URL",
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
+        "World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
+    )
+    MAP_TILE_ATTRIBUTION: str = os.getenv(
+        "MAP_TILE_ATTRIBUTION",
+        "Mapa base &copy; Esri, HERE, Garmin, "
+        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    )
+    MAP_MAX_ZOOM: int = int(os.getenv("MAP_MAX_ZOOM", "16"))
 
     # Autenticación (ver api/auth.py). API_KEY es la clave de operador compartida;
     # SESSION_SECRET firma las cookies del navegador y debe ser un secreto *distinto*,
@@ -166,6 +207,40 @@ def _validate_settings() -> None:
         )
     if len(settings.API_KEY) < 16:
         raise RuntimeError("API_KEY must be at least 16 characters.")
+    if len(settings.SESSION_SECRET) < 32:
+        raise RuntimeError("SESSION_SECRET must be at least 32 characters.")
+    if not settings.SESSION_COOKIE_SECURE:
+        # No es un error: detrás de un proxy local sin TLS sigue funcionando.
+        # Pero en un despliegue público la cookie viajaría en claro.
+        logger.warning(
+            "APP_ENV=production with SESSION_COOKIE_SECURE=false: the session cookie "
+            "will be sent over plain HTTP. Enable it when serving over HTTPS."
+        )
+
+
+def _csp_origin(url: str) -> str:
+    """Origen CSP de una URL de teselas, p. ej. ``https://*.tile.example.org``.
+
+    Leaflet sustituye ``{s}`` por un subdominio (a, b, c...), así que se
+    traduce a un comodín de subdominio, que es lo que CSP sabe expresar.
+    """
+    parts = urlsplit(url)
+    host = parts.netloc
+    if host.startswith("{s}."):
+        host = "*." + host[len("{s}."):]
+    if parts.scheme not in ("http", "https") or not host or "{" in host:
+        return ""
+    return f"{parts.scheme}://{host}"
+
+
+def tile_host_source() -> str:
+    """Orígenes CSP (separados por espacio) del mapa base y la capa de topónimos."""
+    origins = []
+    for url in (settings.MAP_TILE_URL, settings.MAP_LABELS_URL):
+        origin = _csp_origin(url) if url else ""
+        if origin and origin not in origins:
+            origins.append(origin)
+    return " ".join(origins)
 
 
 _validate_settings()

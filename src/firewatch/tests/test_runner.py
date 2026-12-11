@@ -704,3 +704,53 @@ def test_file_logging_is_enabled_by_default(tmp_path, monkeypatch):
     finally:
         for handler in list(logging.getLogger().handlers):
             logging.getLogger().removeHandler(handler)
+
+
+def test_refresh_fails_loudly_when_the_firms_product_stopped_publishing():
+    """Regression: VIIRS_SNPP_NRT stopped on 2026-11-02 and the refresh kept
+    'succeeding' on empty days for five weeks. A dead product must be a failure,
+    and the loop must not spend requests fetching nothing."""
+    import datetime as dt
+
+    from firewatch import runner
+
+    today = dt.datetime.now(dt.timezone.utc).date()
+    fetched = []
+
+    class FakeClient:
+        source = "VIIRS_SNPP_NRT"
+
+        def coverage(self):
+            return {
+                "VIIRS_SNPP_NRT": (today - dt.timedelta(days=90), today - dt.timedelta(days=39)),
+                "VIIRS_NOAA20_NRT": (today - dt.timedelta(days=90), today),
+            }
+
+        def fetch_by_bbox(self, bbox, date=None):
+            fetched.append(date)
+            return []
+
+    rc = runner.refresh_once(FakeClient(), [("peninsula", "b")], days=2, dry_run=True)
+
+    assert rc == 1
+    assert fetched == []
+
+
+def test_refresh_proceeds_when_availability_cannot_be_checked():
+    """The availability check is a safeguard: an outage there must not stop ingest."""
+    from firewatch import runner
+
+    fetched = []
+
+    class FakeClient:
+        source = "VIIRS_NOAA20_NRT"
+
+        def coverage(self):
+            raise RuntimeError("FIRMS availability endpoint down")
+
+        def fetch_by_bbox(self, bbox, date=None):
+            fetched.append(date)
+            return []
+
+    assert runner.refresh_once(FakeClient(), [("peninsula", "b")], days=1, dry_run=True) == 0
+    assert len(fetched) == 1

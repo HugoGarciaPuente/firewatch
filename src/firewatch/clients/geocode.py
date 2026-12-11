@@ -35,6 +35,7 @@ from typing import Dict, Optional
 import httpx
 
 from firewatch.config import settings
+from firewatch.services.provinces import PROVINCES, first_known_province
 
 logger = logging.getLogger(__name__)
 
@@ -211,18 +212,30 @@ class GeoCodeClient:
         # (Ariège) y `state` la región (Occitanie); en Portugal `county` es el
         # distrito (Aveiro). Por eso el orden es provincia > state_district >
         # county > state, y `community` conserva siempre el nivel superior.
+        candidates = [
+            address.get("province"),
+            address.get("state_district"),
+            address.get("county"),
+            address.get("state"),
+        ]
+        province = str(next((value for value in candidates if value), "") or "")
+        country_code = str(address.get("country_code") or "")
+        province_code = ""
+        if country_code.lower() == "es":
+            # En España el nombre se resuelve contra el catálogo INE: así
+            # ``Alacant / Alicante`` y ``Alicante`` son la misma provincia y las
+            # merindades navarras no cuentan como provincias propias.
+            code = first_known_province(*candidates)
+            if code:
+                province_code = code
+                province = PROVINCES[code].name
         return {
             "locality": locality,
-            "province": str(
-                address.get("province")
-                or address.get("state_district")
-                or address.get("county")
-                or address.get("state")
-                or ""
-            ),
+            "province": province,
+            "province_code": province_code,
             "community": str(address.get("state") or ""),
             "country": str(address.get("country") or ""),
-            "country_code": str(address.get("country_code") or ""),
+            "country_code": country_code,
             "display_name": display_name,
         }
 

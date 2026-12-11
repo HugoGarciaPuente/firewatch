@@ -451,3 +451,27 @@ def test_weather_client_retries_a_failure_after_the_ttl():
     assert client.get_weather(40.4168, -3.7038) is None
 
     assert calls["n"] == 2
+
+
+def test_firms_coverage_parses_data_availability():
+    import datetime as dt
+
+    import httpx
+
+    from firewatch.clients.firms import FirmsClient
+
+    body = (
+        "data_id,min_date,max_date\n"
+        "VIIRS_NOAA20_NRT,2026-09-01,2026-12-11\n"
+        "VIIRS_SNPP_NRT,2026-09-01,2026-11-02\n"
+    )
+
+    def handler(request):
+        assert "/data_availability/csv/" in request.url.path
+        return httpx.Response(200, text=body)
+
+    client = FirmsClient(client=httpx.Client(transport=httpx.MockTransport(handler)), api_key="k")
+    coverage = client.coverage()
+
+    assert coverage["VIIRS_SNPP_NRT"] == (dt.date(2026, 9, 1), dt.date(2026, 11, 2))
+    assert coverage["VIIRS_NOAA20_NRT"][1] == dt.date(2026, 12, 11)

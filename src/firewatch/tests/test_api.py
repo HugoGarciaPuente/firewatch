@@ -77,9 +77,17 @@ def test_openapi_document_generated():
     assert {"date", "model"} <= set(forecast_params)
 
 
+def _assert_redirects_to_login(path):
+    """Without a session a page answers 303 -> /login and never ships its HTML."""
+    response = client.get(path, follow_redirects=False)
+    assert response.status_code == 303, path
+    assert response.headers["location"] == "/login"
+    assert "<html" not in response.text.lower()
+
+
 def test_dashboard_endpoint_requires_session(authed):
     """The dashboard is browser-only: no session, no dashboard."""
-    assert client.get("/dashboard").status_code == 401
+    _assert_redirects_to_login("/dashboard")
 
     response = authed.get("/dashboard")
     assert response.status_code == 200
@@ -88,7 +96,7 @@ def test_dashboard_endpoint_requires_session(authed):
 
 def test_stats_page_requires_session(authed):
     """The statistics page is another dashboard shell: it must not be public."""
-    assert client.get("/stats").status_code == 401
+    _assert_redirects_to_login("/stats")
 
     response = authed.get("/stats")
     assert response.status_code == 200
@@ -97,7 +105,7 @@ def test_stats_page_requires_session(authed):
 
 def test_forecast_page_requires_session(authed):
     """The forecast map is a separate dashboard shell and must stay protected."""
-    assert client.get("/forecast").status_code == 401
+    _assert_redirects_to_login("/forecast")
 
     response = authed.get("/forecast")
     assert response.status_code == 200
@@ -107,7 +115,7 @@ def test_forecast_page_requires_session(authed):
 
 def test_sources_page_requires_session(authed):
     """The sources page is part of the protected shell, not a public readme."""
-    assert client.get("/sources").status_code == 401
+    _assert_redirects_to_login("/sources")
 
     response = authed.get("/sources")
     assert response.status_code == 200
@@ -492,6 +500,129 @@ def test_locality_stats_rejects_invalid_filters(authed, query):
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize(
+    "query",
+    ["date=2026-13-01", "risk_level=apocalyptic", "bbox=1,2,3", "bbox=50,-9,40,3"],
+)
+def test_events_rejects_invalid_filters_before_touching_the_database(authed, query):
+    """These used to reach Postgres and come back as a 500."""
+    assert authed.get(f"/api/v1/fire/events?{query}").status_code == 422
+
+
+def test_stats_rejects_an_invalid_date(authed):
+    assert authed.get("/api/v1/fire/stats?date=yesterday").status_code == 422
+
+
+def test_events_reports_the_total_before_the_limit(authed, monkeypatch):
+    """A day with more points than `limit` must not look complete."""
+    from datetime import date
+
+    from firewatch.api import endpoints as ep
+
+    rows = [
+        {
+            "acq_date": date(2026, 8, 12),
+            "latitude": 42.0 + i,
+            "longitude": -7.0,
+            "brightness": 330.0,
+            "scan": 0.4,
+            "track": 0.4,
+            "acquisition_date": date(2026, 8, 12),
+            "updated_at": None,
+            "risk_level": "high",
+            "risk_score": 0.6,
+            "risk_factors": {},
+            "locality": None,
+            "total_count": 740,
+        }
+        for i in range(2)
+    ]
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self.sql = sql
+
+        def fetchall(self):
+            return rows
+
+    class FakeConn:
+        def cursor(self, *args, **kwargs):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ep.psycopg2, "connect", lambda *args, **kwargs: FakeConn())
+
+    response = authed.get("/api/v1/fire/events?date=2026-08-12&limit=2")
+
+    assert response.status_code == 200
+    assert response.headers["x-total-count"] == "740"
+    body = response.json()
+    assert len(body) == 2
+    assert "total_count" not in body[0]
+
+
+def test_database_outage_is_a_503_without_driver_details(authed, monkeypatch):
+    import psycopg2
+
+    def refuse(*args, **kwargs):
+        raise psycopg2.OperationalError('connection to server at "db.internal" failed')
+
+    monkeypatch.setattr(psycopg2, "connect", refuse)
+
+    for path in ("/api/v1/fire/stats", "/health/db"):
+        response = authed.get(path)
+        assert response.status_code == 503, path
+        assert "db.internal" not in response.text
+
+
+def test_ingest_accepts_the_api_key_for_automation(monkeypatch):
+    """Automation should not have to fake a browser login to trigger an ingest."""
+    from firewatch.api import endpoints as ep
+
+    scheduled = []
+    monkeypatch.setattr(ep, "_run_ingest", lambda *args: scheduled.append(args))
+
+    anonymous = TestClient(app)
+    assert anonymous.post("/api/v1/fire/ingest").status_code == 401
+
+    response = anonymous.post(
+        "/api/v1/fire/ingest?date=2026-08-12", headers={"X-API-Key": API_KEY}
+    )
+    assert response.status_code == 202
+    assert response.json()["date"] == "2026-08-12"
+    assert len(scheduled) == 1
+
+
+def test_ingest_rejects_a_bad_date_before_scheduling(monkeypatch):
+    from firewatch.api import endpoints as ep
+
+    scheduled = []
+    monkeypatch.setattr(ep, "_run_ingest", lambda *args: scheduled.append(args))
+
+    response = TestClient(app).post(
+        "/api/v1/fire/ingest?date=12/08/2026", headers={"X-API-Key": API_KEY}
+    )
+    assert response.status_code == 422
+    assert scheduled == []
+
+
+def test_meta_exposes_version_and_tiles(authed):
+    from firewatch.config import settings
+
+    data = authed.get("/api/v1/meta").json()
+    assert data["version"] == settings.APP_VERSION
+    assert "{z}" in data["tiles"]["url"]
+    assert TestClient(app).get("/api/v1/meta").status_code == 401
+
+
 def test_fire_endpoints_require_a_session():
     """Unauthenticated reads must be refused, not served."""
     for path in (
@@ -536,11 +667,23 @@ def test_session_endpoint_reports_state():
 
 
 def test_logout_invalidates_the_session(authed):
-    assert authed.get("/api/v1/fire/stats").status_code == 200
+    """Logout must kill the token server-side, not only delete the browser cookie.
+
+    The old test hit /fire/stats, so it needed a live database. A copy of the
+    cookie (another tab, a stolen value) presented after logout is the case that
+    matters, and it needs no database: /auth/session and /static answer alone.
+    """
+    from firewatch.api.auth import SESSION_COOKIE
+
+    token = authed.cookies.get(SESSION_COOKIE)
+    assert authed.get("/auth/session").json() == {"authenticated": True}
 
     assert authed.post("/auth/logout").status_code == 200
 
-    assert authed.get("/api/v1/fire/stats").status_code == 401
+    replay = TestClient(app)
+    replay.cookies.set(SESSION_COOKIE, token)
+    assert replay.get("/auth/session").json() == {"authenticated": False}
+    assert replay.get("/static/app.js").status_code == 401
 
 
 def test_session_cookie_cannot_be_forged():
@@ -633,10 +776,56 @@ def test_static_assets_served_with_session(authed):
 
 
 def test_login_page_does_not_depend_on_protected_static():
-    """The login page cannot load /static/style.css any more, so it must inline it."""
+    """The login page renders before any session exists.
+
+    Anything it loads from /static would be a 401, so it must only reference
+    public assets, and those must actually be reachable without a cookie.
+    """
+    import re
+
     body = client.get("/login").text
-    assert "/static/style.css" not in body, "login page would render unstyled"
-    assert "--bg-main" in body, "login page should carry its own variables"
+    assert "/static/" not in body, "login page would render broken"
+    public_refs = re.findall(r'(?:src|href)="(/public/[^"?]+)', body)
+    assert public_refs, "login page should load its script from /public"
+    for ref in public_refs:
+        assert client.get(ref).status_code == 200, ref
+
+
+def test_root_sends_browsers_to_the_dashboard():
+    response = client.get("/", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/dashboard"
+
+
+def test_responses_carry_security_headers():
+    """The CSP forbids inline and third-party scripts on every page."""
+    response = client.get("/login")
+    csp = response.headers["content-security-policy"]
+    assert "script-src 'self'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "unsafe-inline" not in csp.split("script-src")[1].split(";")[0]
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_csp_allows_the_configured_tile_host():
+    from firewatch.api.main import CSP
+    from firewatch.config import tile_host_source
+
+    host = tile_host_source()
+    assert host.startswith("https://")
+    assert host in CSP.split("img-src")[1].split(";")[0]
+
+
+def test_pages_only_load_scripts_from_the_own_origin():
+    """Third-party CDNs would be blocked by the CSP, and leak visits to them."""
+    import re
+
+    static_dir = Path(__file__).resolve().parents[1] / "static"
+    for name in ("index.html", "stats.html", "forecast.html", "sources.html", "login.html"):
+        body = (static_dir / name).read_text(encoding="utf-8")
+        for ref in re.findall(r'<(?:script|link)[^>]+(?:src|href)="([^"]+)"', body):
+            assert ref.startswith("/"), f"{name} loads {ref}"
+        assert not re.search(r"<script>(?!\s*</script>)", body), f"{name} has inline script"
 
 
 def test_forecast_is_a_separate_page_with_a_province_map():

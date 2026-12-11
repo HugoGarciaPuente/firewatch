@@ -3,166 +3,149 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>🔥 FireWatch — Estadísticas</title>
-
-  <!-- Google Fonts: Inter + JetBrains Mono (mismas que el dashboard) -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-
-  <link rel="stylesheet" href="/static/style.css?v=17">
+  <meta name="theme-color" content="#141c21">
+  <title>Estadísticas · FireWatch</title>
+  <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/public/fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/public/fonts/barlow-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/style.css?v=24">
 </head>
 <body>
-  <div class="app-container">
-    <header class="app-header">
-      <div class="brand">
-        <span class="brand-icon">🔥</span>
-        <div>
-          <h1 class="brand-title">FireWatch <span class="badge badge-phase">Estadísticas</span></h1>
-          <p class="brand-subtitle">Agregación histórica por provincia y municipio</p>
+  <a class="skip-link" href="#main">Saltar al contenido</a>
+
+  <header class="topbar">
+    <a class="brand" href="/dashboard" aria-label="FireWatch, mapa de focos">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="12.5" fill="none" stroke="#6fc3d6" stroke-width="2" stroke-dasharray="3.5 2.6" stroke-linecap="round"/><path d="M16.4 7.6c.7 3.6 5.4 5.5 5.4 10.6a5.8 5.8 0 0 1-11.6 0c0-2.7 1.5-4.4 2.6-5.4.1 1.8.9 2.9 2 3.1-.4-3.4-.4-5.6 1.6-8.3z" fill="#ee8b2c"/></svg>
+      <span class="brand-name" translate="no">FireWatch</span>
+    </a>
+    <nav class="nav" aria-label="Secciones">
+      <a href="/dashboard">Mapa</a>
+      <a href="/stats" aria-current="page">Estadísticas</a>
+      <a href="/forecast">Pronóstico</a>
+      <a href="/sources">Fuentes</a>
+    </nav>
+    <div class="topbar-meta">
+      <span class="freshness" id="freshness"></span>
+      <span class="status" id="system-status" role="status">
+        <span class="status-dot"></span><span class="status-text">Conectando…</span>
+      </span>
+      <button type="button" id="btn-logout" class="btn">Salir</button>
+    </div>
+  </header>
+
+  <main class="page" id="main">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">Estadísticas</h1>
+        <p class="page-lede">Focos detectados agrupados por provincia y municipio. Los periodos
+          se cuentan hacia atrás desde el último día con datos, no desde hoy.</p>
+      </div>
+    </div>
+
+    <form class="toolbar" id="stats-filters" aria-label="Filtros">
+      <div class="field wide">
+        <label for="stats-province">Provincia</label>
+        <select id="stats-province" name="province" class="form-select">
+          <option value="">Todas las provincias</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="stats-period">Periodo</label>
+        <select id="stats-period" name="period" class="form-select">
+          <option value="all">Todo el histórico</option>
+          <option value="last-day">Último día</option>
+          <option value="last-week">Última semana</option>
+          <option value="last-month">Último mes</option>
+          <option value="last-year">Último año</option>
+          <option value="single">Un día concreto</option>
+          <option value="custom">Rango de fechas</option>
+        </select>
+      </div>
+
+      <div class="field" id="stats-single-field" hidden>
+        <label for="stats-single-date">Día</label>
+        <input type="date" id="stats-single-date" name="date" class="form-input" autocomplete="off">
+      </div>
+
+      <div class="toolbar-range" id="stats-range-field" hidden>
+        <div class="field">
+          <label for="stats-start">Desde</label>
+          <input type="date" id="stats-start" name="start" class="form-input" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="stats-end">Hasta</label>
+          <input type="date" id="stats-end" name="end" class="form-input" autocomplete="off">
         </div>
       </div>
 
-      <div class="header-actions">
-        <a href="/dashboard" class="btn btn-secondary" title="Volver al mapa">
-          <span class="icon">🗺️</span> Mapa
-        </a>
-        <a href="/forecast" class="btn btn-secondary" title="Mapa de probabilidad provincial a 24 h">
-          <span class="icon">📈</span> Pronóstico
-        </a>
-        <a href="/sources" class="btn btn-secondary" title="APIs, datos y método">
-          <span class="icon">📚</span> Fuentes
-        </a>
-        <button id="btn-refresh-stats" class="btn btn-secondary" title="Actualizar datos">
-          <span class="icon">🔄</span> Actualizar
-        </button>
-        <button id="btn-logout" class="btn btn-secondary" title="Cerrar sesión">
-          <span class="icon">⎋</span> Salir
-        </button>
-      </div>
-    </header>
+      <span class="toolbar-scope" id="stats-scope" aria-live="polite">Cargando…</span>
+    </form>
 
-    <main class="stats-main">
-      <!-- KPIs -->
-      <section class="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-label">Focos</div>
-          <div class="kpi-value" id="stat-total">-</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Municipios</div>
-          <div class="kpi-value" id="stat-municipalities">-</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Provincias</div>
-          <div class="kpi-value" id="stat-provinces">-</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Días con datos</div>
-          <div class="kpi-value" id="stat-days">-</div>
-        </div>
-        <div class="kpi-card kpi-high">
-          <div class="kpi-label">Riesgo alto + extremo</div>
-          <div class="kpi-value" id="stat-high">-</div>
-        </div>
-      </section>
+    <dl class="kpis" aria-label="Totales del periodo">
+      <div><dt>Focos</dt><dd id="stat-total">–</dd></div>
+      <div><dt>Municipios</dt><dd id="stat-municipalities">–</dd></div>
+      <div><dt>Provincias</dt><dd id="stat-provinces">–</dd></div>
+      <div><dt>Días con focos</dt><dd id="stat-days">–</dd></div>
+      <div class="warm"><dt>Riesgo alto o extremo</dt><dd id="stat-high">–</dd></div>
+    </dl>
 
-      <!-- Filtros -->
-      <section class="stats-toolbar">
-        <div class="filter-field">
-          <label for="stats-province">Provincia</label>
-          <select id="stats-province" class="form-select">
-            <option value="">Todas las provincias</option>
-          </select>
+    <section class="panels" aria-label="Detalle">
+      <article class="panel panel-wide">
+        <h2 class="panel-title">Focos por día</h2>
+        <div class="chart-wrap">
+          <svg id="daily-chart" class="chart" viewBox="0 0 1200 240" role="img"
+               aria-label="Número de focos por día de adquisición"></svg>
         </div>
-
-        <div class="filter-field">
-          <label for="stats-period">Periodo</label>
-          <select id="stats-period" class="form-select">
-            <option value="all">Todo el histórico</option>
-            <option value="last-day">Último día</option>
-            <option value="last-week">Última semana</option>
-            <option value="last-month">Último mes</option>
-            <option value="last-year">Último año</option>
-            <option value="single">Fecha concreta</option>
-            <option value="custom">Rango personalizado</option>
-          </select>
+        <div class="chart-legend" aria-hidden="true">
+          <span><i style="background:#5b6f7a"></i>Todos los focos</span>
+          <span><i style="background:#ee8b2c"></i>Riesgo alto o extremo</span>
         </div>
+      </article>
 
-        <div class="filter-field" id="stats-single-field" hidden>
-          <label for="stats-single-date">Fecha</label>
-          <input type="date" id="stats-single-date" class="form-input">
+      <article class="panel panel-wide">
+        <h2 class="panel-title">Distribución del riesgo</h2>
+        <div id="risk-stack" class="risk-stack" role="img" aria-label="Distribución por nivel de riesgo"></div>
+        <div id="risk-legend" class="risk-legend"></div>
+      </article>
+
+      <article class="panel">
+        <h2 class="panel-title">Provincias con más focos</h2>
+        <div id="provinces-list" class="bar-list">
+          <div class="placeholder">Cargando…</div>
         </div>
+      </article>
 
-        <div class="stats-range" id="stats-range-field" hidden>
-          <div class="filter-field">
-            <label for="stats-start">Desde</label>
-            <input type="date" id="stats-start" class="form-input">
-          </div>
-          <div class="filter-field">
-            <label for="stats-end">Hasta</label>
-            <input type="date" id="stats-end" class="form-input">
-          </div>
+      <article class="panel">
+        <h2 class="panel-title">Municipios con más focos</h2>
+        <div class="table-wrap">
+          <table class="stats-table">
+            <thead>
+              <tr>
+                <th scope="col" class="num">#</th>
+                <th scope="col">Municipio</th>
+                <th scope="col">Provincia</th>
+                <th scope="col" class="num">Focos</th>
+                <th scope="col" class="num">Alto o extremo</th>
+                <th scope="col" class="num">Score máx.</th>
+              </tr>
+            </thead>
+            <tbody id="municipalities-body">
+              <tr><td colspan="6" class="placeholder">Cargando…</td></tr>
+            </tbody>
+          </table>
         </div>
+      </article>
+    </section>
 
-        <span class="stats-toolbar-hint" id="stats-scope">Cargando…</span>
-      </section>
+    <p class="note">
+      La provincia sale de la geocodificación inversa de cada punto con Nominatim
+      (OpenStreetMap). Los focos sin localidad resuelta cuentan en el total pero no en las
+      clasificaciones. «Alto o extremo» suma los focos con score de 0,50 o más.
+    </p>
+  </main>
 
-      <!-- Paneles -->
-      <section class="stats-grid">
-        <div class="stats-card">
-          <h2 class="stats-card-title">Distribución de riesgo</h2>
-          <div id="risk-stack" class="risk-stack" aria-label="Distribución por nivel de riesgo"></div>
-          <div id="risk-legend" class="risk-legend"></div>
-        </div>
-
-        <div class="stats-card">
-          <h2 class="stats-card-title">Evolución diaria</h2>
-          <div class="chart-wrap">
-            <svg id="daily-chart" viewBox="0 0 800 240" role="img"
-                 aria-label="Número de focos por día de adquisición"></svg>
-          </div>
-        </div>
-
-        <div class="stats-card">
-          <h2 class="stats-card-title">Provincias más afectadas</h2>
-          <div id="provinces-list" class="bar-list">
-            <div class="loading-placeholder">Cargando…</div>
-          </div>
-        </div>
-
-        <div class="stats-card">
-          <h2 class="stats-card-title">Municipios más afectados</h2>
-          <div class="table-wrap">
-            <table class="stats-table">
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>Municipio</th>
-                  <th>Provincia</th>
-                  <th class="num">Focos</th>
-                  <th class="num">Alto+</th>
-                  <th class="num">Máx.</th>
-                </tr>
-              </thead>
-              <tbody id="municipalities-body">
-                <tr><td colspan="6" class="loading-placeholder">Cargando…</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <p class="stats-note">
-        Agregación sobre la localidad reverse-geocodificada con Nominatim. «Provincia» es la unidad
-        administrativa intermedia (provincia española, departamento francés, distrito portugués);
-        «Alto+» suma riesgo alto y extremo. Los focos sin localidad resuelta se cuentan en el total
-        pero no entran en los rankings. Los presets de periodo se anclan al último día con datos,
-        no a la fecha de hoy.
-      </p>
-    </main>
-  </div>
-
-  <script src="/static/stats.js?v=6"></script>
+  <script src="/static/common.js?v=2"></script>
+  <script src="/static/stats.js?v=7"></script>
 </body>
 </html>

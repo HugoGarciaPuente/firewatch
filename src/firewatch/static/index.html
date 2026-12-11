@@ -3,194 +3,156 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>🔥 FireWatch — Dashboard de Incendios Forestales</title>
-
-  <!-- Leaflet CSS -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
-  
-  <!-- Google Fonts: Inter -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-
-  <link rel="stylesheet" href="/static/style.css?v=17">
+  <meta name="theme-color" content="#141c21">
+  <title>Mapa de focos · FireWatch</title>
+  <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/public/fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/public/fonts/barlow-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="/static/vendor/leaflet.markercluster/MarkerCluster.css">
+  <link rel="stylesheet" href="/static/style.css?v=24">
 </head>
 <body>
-  <div class="app-container">
-    <!-- Encabezado -->
-    <header class="app-header">
-      <div class="brand">
-        <span class="brand-icon">🔥</span>
-        <div>
-          <h1 class="brand-title">FireWatch </h1>
-          <p class="brand-subtitle">Detección Satelital FIRMS &amp; Modelado de Riesgo en Tiempo Real</p>
+  <a class="skip-link" href="#rail">Saltar a los filtros</a>
+
+  <header class="topbar">
+    <a class="brand" href="/dashboard" aria-label="FireWatch, mapa de focos">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="12.5" fill="none" stroke="#6fc3d6" stroke-width="2" stroke-dasharray="3.5 2.6" stroke-linecap="round"/><path d="M16.4 7.6c.7 3.6 5.4 5.5 5.4 10.6a5.8 5.8 0 0 1-11.6 0c0-2.7 1.5-4.4 2.6-5.4.1 1.8.9 2.9 2 3.1-.4-3.4-.4-5.6 1.6-8.3z" fill="#ee8b2c"/></svg>
+      <span class="brand-name" translate="no">FireWatch</span>
+    </a>
+    <nav class="nav" aria-label="Secciones">
+      <a href="/dashboard" aria-current="page">Mapa</a>
+      <a href="/stats">Estadísticas</a>
+      <a href="/forecast">Pronóstico</a>
+      <a href="/sources">Fuentes</a>
+    </nav>
+    <div class="topbar-meta">
+      <span class="freshness" id="freshness"></span>
+      <span class="status" id="system-status" role="status">
+        <span class="status-dot"></span><span class="status-text">Conectando…</span>
+      </span>
+      <button type="button" id="btn-logout" class="btn">Salir</button>
+    </div>
+  </header>
+
+  <main class="workspace" id="main">
+    <div class="map-wrapper">
+      <div id="map" class="map" role="region" aria-label="Mapa de focos detectados"></div>
+      <div class="map-controls">
+        <div class="map-panel" role="group" aria-label="Encuadre del mapa">
+          <button type="button" class="chip" data-bbox="35.9,-9.6,43.9,3.6" aria-pressed="true">Península</button>
+          <button type="button" class="chip" data-bbox="38.5,0.9,40.2,4.5" aria-pressed="false">Baleares</button>
+          <button type="button" class="chip" data-bbox="27.5,-18.3,29.5,-13.3" aria-pressed="false">Canarias</button>
+          <button type="button" class="chip" data-bbox="27.4,-18.7,43.9,4.7" aria-pressed="false">España</button>
+        </div>
+        <div class="map-panel" role="group" aria-label="Capas">
+          <span class="map-panel-label">Capas</span>
+          <button type="button" class="chip" id="layer-points" aria-pressed="true">Focos</button>
+          <button type="button" class="chip" id="layer-heat" aria-pressed="false">Densidad</button>
+        </div>
+        <div class="map-legend" aria-label="Leyenda de riesgo">
+          <span class="legend-item"><span class="swatch lvl-extreme"></span>Extremo</span>
+          <span class="legend-item"><span class="swatch lvl-high"></span>Alto</span>
+          <span class="legend-item"><span class="swatch lvl-moderate"></span>Moderado</span>
+          <span class="legend-item"><span class="swatch lvl-low"></span>Bajo</span>
         </div>
       </div>
+      <div class="map-status" id="map-status" hidden></div>
+    </div>
 
-      <div class="header-actions">
-        <div class="status-indicator" id="system-status">
-          <span class="status-dot"></span>
-          <span class="status-text">Conectando...</span>
+    <aside class="rail" id="rail" aria-label="Día, filtros y focos">
+      <section class="rail-section" aria-labelledby="signature-title">
+        <h2 class="visually-hidden" id="signature-title">Resumen del día</h2>
+        <div class="signature-date">
+          <strong id="signature-day">Cargando…</strong>
+          <span id="signature-max"></span>
         </div>
-        <a href="/stats" class="btn btn-secondary" title="Ver estadísticas por provincia y municipio">
-          <span class="icon">📊</span> Estadísticas
-        </a>
-        <a href="/forecast" class="btn btn-secondary" title="Mapa de probabilidad provincial a 24 h">
-          <span class="icon">📈</span> Pronóstico
-        </a>
-        <a href="/sources" class="btn btn-secondary" title="APIs, datos y método">
-          <span class="icon">📚</span> Fuentes
-        </a>
-        <button id="btn-refresh" class="btn btn-secondary" title="Actualizar datos">
-          <span class="icon">🔄</span> Actualizar
-        </button>
-        <button id="btn-logout" class="btn btn-secondary" title="Cerrar sesión">
-          <span class="icon">⎋</span> Salir
-        </button>
-      </div>
-    </header>
+        <div class="signature-total">
+          <span class="signature-number" id="kpi-total">–</span>
+          <span class="signature-unit" id="signature-unit">focos</span>
+        </div>
+        <div class="signature-bar" id="signature-bar" role="img" aria-label="Distribución por nivel de riesgo"></div>
+        <dl class="signature-legend">
+          <div><dt><span class="swatch lvl-extreme"></span>Extremo</dt><dd id="kpi-extreme">0</dd></div>
+          <div><dt><span class="swatch lvl-high"></span>Alto</dt><dd id="kpi-high">0</dd></div>
+          <div><dt><span class="swatch lvl-moderate"></span>Moderado</dt><dd id="kpi-moderate">0</dd></div>
+          <div><dt><span class="swatch lvl-low"></span>Bajo</dt><dd id="kpi-low">0</dd></div>
+        </dl>
+        <p class="signature-foot">Riesgo heurístico por foco: brillo del satélite, humedad del combustible y viento.</p>
+      </section>
 
-    <!-- Fila de métricas -->
-    <section class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label">Focos Activos</div>
-        <div class="kpi-value" id="kpi-total">-</div>
-        <div class="kpi-hint" id="kpi-date-range">Sin datos</div>
-      </div>
-      <div class="kpi-card kpi-extreme">
-        <div class="kpi-label">Riesgo Extremo</div>
-        <div class="kpi-value" id="kpi-extreme">0</div>
-        <div class="kpi-hint">indice &ge; 0.75</div>
-      </div>
-      <div class="kpi-card kpi-high">
-        <div class="kpi-label">Riesgo Alto</div>
-        <div class="kpi-value" id="kpi-high">0</div>
-        <div class="kpi-hint">indice 0.50 - 0.74</div>
-      </div>
-      <div class="kpi-card kpi-moderate">
-        <div class="kpi-label">Riesgo Moderado</div>
-        <div class="kpi-value" id="kpi-moderate">0</div>
-        <div class="kpi-hint">indice 0.25 - 0.49</div>
-      </div>
-      <div class="kpi-card kpi-low">
-        <div class="kpi-label">Riesgo Bajo</div>
-        <div class="kpi-value" id="kpi-low">0</div>
-        <div class="kpi-hint">indice &lt; 0.25</div>
-      </div>
-    </section>
-
-    <!-- Espacio principal (Mapa y panel lateral) -->
-    <main class="workspace">
-      <!-- Contenedor del mapa Leaflet -->
-      <div class="map-wrapper">
-        <div id="map"></div>
-        <div class="map-overlay-controls">
-          <div class="preset-regions">
-            <span class="preset-label">Vistas:</span>
-            <button class="btn-chip active" data-bbox="35.9,-9.6,43.9,3.6">Península Ibérica</button>
-            <button class="btn-chip" data-bbox="38.5,0.4,40.7,4.7">Baleares</button>
-            <button class="btn-chip" data-bbox="27.4,-18.7,29.6,-13.1">Canarias</button>
-            <button class="btn-chip" data-bbox="27.4,-18.7,43.9,4.7">España</button>
+      <section class="rail-section" aria-labelledby="calendar-title">
+        <h2 class="rail-title" id="calendar-title">Día de adquisición</h2>
+        <div class="calendar">
+          <div class="cal-header">
+            <button type="button" id="cal-prev-month" class="btn btn-icon" aria-label="Mes anterior">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <span class="cal-month-label" id="cal-month-label" aria-live="polite">—</span>
+            <button type="button" id="cal-next-month" class="btn btn-icon" aria-label="Mes siguiente">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
           </div>
-          <div class="map-legend">
-            <div class="legend-title">Nivel de Riesgo</div>
-            <div class="legend-items">
-              <span class="legend-item"><span class="dot dot-extreme"></span> Extremo</span>
-              <span class="legend-item"><span class="dot dot-high"></span> Alto</span>
-              <span class="legend-item"><span class="dot dot-moderate"></span> Moderado</span>
-              <span class="legend-item"><span class="dot dot-low"></span> Bajo</span>
-            </div>
+          <div class="cal-weekdays" aria-hidden="true">
+            <span>L</span><span>M</span><span>X</span><span>J</span><span>V</span><span>S</span><span>D</span>
+          </div>
+          <div id="calendar-grid" class="cal-grid">
+            <div class="placeholder" style="grid-column: 1 / -1">Cargando…</div>
           </div>
         </div>
-      </div>
-
-      <!-- Barra lateral e inspector -->
-      <aside class="sidebar">
-        <!-- Controles de filtrado -->
-        <div class="panel-section">
-          <h2 class="panel-title">Filtros de Análisis</h2>
-          
-          <div class="filter-group">
-            <label>Día de adquisición</label>
-            <div id="date-summary" class="date-summary">
-              <span class="date-summary-main">Cargando fecha...</span>
-              <span class="date-summary-sub" id="date-summary-sub">&nbsp;</span>
-            </div>
-
-            <div class="calendar">
-              <div class="cal-header">
-                <button type="button" id="cal-prev-month" class="btn-nav" title="Mes anterior">‹</button>
-                <span class="cal-month-label" id="cal-month-label">—</span>
-                <button type="button" id="cal-next-month" class="btn-nav" title="Mes siguiente">›</button>
-              </div>
-
-              <div class="cal-weekdays">
-                <span>L</span><span>M</span><span>X</span><span>J</span><span>V</span><span>S</span><span>D</span>
-              </div>
-
-              <div id="calendar-grid" class="cal-grid">
-                <div class="loading-placeholder">Cargando...</div>
-              </div>
-            </div>
-
-            <div class="history-actions">
-              <button type="button" id="btn-day-last" class="btn-chip active">Último día</button>
-            </div>
-            <small class="form-hint">Los días con punto tienen datos. Selecciona uno para filtrar mapa e indicadores.</small>
-          </div>
-
-          <div class="filter-group">
-            <label for="filter-risk">Nivel de Riesgo</label>
-            <select id="filter-risk" class="form-select">
-              <option value="">Todos los niveles</option>
-              <option value="extreme">Extremo</option>
-              <option value="high">Alto</option>
-              <option value="moderate">Moderado</option>
-              <option value="low">Bajo</option>
-            </select>
-          </div>
-          <div class="filter-group">
-            <div class="slider-header">
-              <label for="filter-score">Puntuación Mínima</label>
-              <span id="score-val" class="slider-val">0.00</span>
-            </div>
-            <input type="range" id="filter-score" min="0" max="1" step="0.05" value="0" class="form-range">
-          </div>
+        <div class="cal-actions">
+          <span class="hint">La marca inferior indica el riesgo más alto del día.</span>
+          <button type="button" id="btn-day-last" class="chip">Último día</button>
         </div>
+      </section>
 
-        <!-- Inspector del evento seleccionado -->
-        <div class="panel-section" id="inspector-panel" style="display: none;">
-          <div class="inspector-header">
-            <h2 class="panel-title">Detalle del Foco</h2>
-            <button id="btn-close-inspector" class="btn-close">&times;</button>
-          </div>
-          <div id="inspector-content" class="inspector-body">
-            <!-- Contenido dinámico -->
-          </div>
+      <section class="rail-section stack" aria-labelledby="filters-title">
+        <h2 class="visually-hidden" id="filters-title">Filtros</h2>
+        <div class="field">
+          <label for="filter-risk">Nivel de riesgo</label>
+          <select id="filter-risk" class="form-select" name="risk">
+            <option value="">Todos los niveles</option>
+            <option value="extreme">Extremo</option>
+            <option value="high">Alto</option>
+            <option value="moderate">Moderado</option>
+            <option value="low">Bajo</option>
+          </select>
         </div>
-
-        <!-- Lista de eventos -->
-        <div class="panel-section flex-1 event-list-section">
-          <div class="list-header">
-            <h2 class="panel-title">Focos Detectados (<span id="event-count">0</span>)</h2>
+        <div class="field">
+          <div class="range-head">
+            <label for="filter-score" class="field-label">Score mínimo</label>
+            <output id="score-val" class="range-value" for="filter-score">0,00</output>
           </div>
-          <div id="events-list" class="events-list">
-            <div class="loading-placeholder">Cargando anomalías térmicas...</div>
-          </div>
+          <input type="range" id="filter-score" name="min" min="0" max="1" step="0.05" value="0" class="form-range">
         </div>
-      </aside>
-    </main>
-  </div>
+      </section>
 
-  <!-- Leaflet JS -->
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-  <!-- Leaflet.heat (capa de mapa de calor) -->
-  <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
-  <!-- Leaflet.markercluster (cluster de marcadores) -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css">
-  <script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
-  <!-- Código de la aplicación -->
-  <script src="/static/app.js?v=14"></script>
+      <section class="rail-section" id="inspector-panel" aria-labelledby="inspector-title" hidden>
+        <div class="inspector-head">
+          <h2 class="inspector-place" id="inspector-title">Foco</h2>
+          <button type="button" id="btn-close-inspector" class="btn btn-icon" aria-label="Cerrar el detalle del foco">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <div id="inspector-content"></div>
+      </section>
+
+      <section class="rail-section" aria-labelledby="events-title">
+        <div class="rail-title-row">
+          <h2 class="rail-title" id="events-title">Focos</h2>
+          <span class="rail-count" id="event-count" aria-live="polite"></span>
+        </div>
+        <div id="events-list" class="events-list">
+          <div class="placeholder">Cargando focos…</div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/static/vendor/leaflet/leaflet.js"></script>
+  <script src="/static/vendor/leaflet.heat/leaflet-heat.js"></script>
+  <script src="/static/vendor/leaflet.markercluster/leaflet.markercluster.js"></script>
+  <script src="/static/common.js?v=2"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>

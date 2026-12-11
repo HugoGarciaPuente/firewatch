@@ -4,6 +4,7 @@
 
 ```
 firewatch/
+├── .github/workflows/ci.yml   # ruff + pytest + build of the 4 image targets
 ├── Dockerfile                 # One Dockerfile, 4 targets: acquisition/processing/forecast/api
 ├── .dockerignore              # Keeps .env and tests out of the image
 ├── docker-compose.yml          # 6 services; each app service names its build target
@@ -45,20 +46,25 @@ firewatch/
 │   │   │   └── train.py        # Temporal split, climatology/logistic/HGB
 │   │   ├── api/                # FastAPI application
 │   │   │   ├── __init__.py
-│   │   │   ├── auth.py         # API key + signed session cookie
+│   │   │   ├── auth.py         # API key + signed, revocable session cookie
 │   │   │   ├── auth_routes.py  # /auth/login, /auth/logout, login page
 │   │   │   ├── ratelimit.py    # Login throttle: 5 attempts/min per client
-│   │   │   ├── main.py         # FastAPI app, docs gating, /static guard
-│   │   │   └── endpoints.py    # API endpoints
+│   │   │   ├── db.py           # connection(): timeouts, 503 on outage, always closes
+│   │   │   ├── schemas.py      # Pydantic response models
+│   │   │   ├── main.py         # FastAPI app, security headers/CSP, /static guard, /public
+│   │   │   └── endpoints.py    # API endpoints (+ /meta, automation ingest)
+│   │   ├── public/             # The ONLY unauthenticated assets: login.js, fonts, favicon
 │   │   ├── static/             # Dashboard assets (session-guarded)
 │   │   │   ├── index.html
 │   │   │   ├── stats.html      # Statistics section (session-guarded)
 │   │   │   ├── forecast.html   # Provincial forecast map (session-guarded)
 │   │   │   ├── sources.html    # Sources, APIs and methodology (session-guarded)
-│   │   │   ├── login.html      # Self-contained: cannot load /static
+│   │   │   ├── login.html      # Inline CSS; may load /public only, never /static
+│   │   │   ├── common.js       # Shared FW helpers: formats, fetch, map, shell
 │   │   │   ├── app.js
 │   │   │   ├── stats.js
 │   │   │   ├── forecast.js
+│   │   │   ├── vendor/         # Leaflet + markercluster + heat, self-hosted (no CDN)
 │   │   │   ├── data/spain-provinces.geojson  # 52 INE province boundaries
 │   │   │   └── style.css
 │   │   └── tests/              # Test suite (mocked, no live calls)
@@ -117,7 +123,7 @@ the country allowlist.
 - `docker compose logs -f forecast` - Watch the 3 h forecast worker
 - `docker compose ps` - Confirm the six services are up (only `api`, `postgres` and `kafka` expose a healthcheck)
 - `pip install -e .` or `pip install -r requirements-dev.txt` - Local dev setup
-- `python -m pytest` - Run tests (243 tests, no live services required)
+- `python -m pytest` - Run tests (267 tests, no live services required)
 - `python -m ruff check src` - Static checks
 - `python -m firewatch.runner ingest` - One-shot FIRMS fetch -> Kafka
 - `python -m firewatch.runner backfill --start-date D --end-date D` - Historical load (one request per day)
@@ -125,6 +131,7 @@ the country allowlist.
 - `python -m firewatch.runner process` - Consumer -> PostGIS (continuous)
 - `python -m firewatch.runner geocode-backfill --limit N` - Fill in missing localities (rate-limited)
 - `python -m firewatch.runner purge-out-of-scope [--dry-run]` - Delete stored points whose geocoded country is outside `FIREWATCH_COUNTRY_CODES` (idempotent)
+- `python -m firewatch.runner normalize-provinces [--dry-run]` - Rename stored `locality.province` to the INE catalogue name (no network, idempotent)
 - `python -m firewatch.runner labels --min-area-ha 1` - Import EFFIS confirmed fires (needs `psycopg2`)
 - `python -m firewatch.runner map-provinces` - Fill `confirmed_fires.province_code` from the INE catalogue
 - `python -m firewatch.runner panel --start-date D --end-date D --min-area-ha 10 --output data/panel_province_day.csv` - Build the province-day panel (needs Postgres)
@@ -190,6 +197,12 @@ the country allowlist.
   a hole on 2026-07-11..16 (NOAA-20/21 return data those days), filled with
   `VIIRS_NOAA21_NRT`: re-running SNPP later adds different pixel centres for the
   same fires instead of replacing them.
+- **SNPP NRT stopped on 2026-11-02; the default source is `VIIRS_NOAA20_NRT`.**
+  The refresh kept "succeeding" with zero rows for weeks. `refresh_once` now
+  calls `FirmsClient.coverage()` first and returns 1 if the configured product
+  is unlisted or its `max_date` is more than `SOURCE_STALE_DAYS` (3) old,
+  logging the current `*_NRT` alternatives. If the availability endpoint itself
+  fails, it proceeds: that check must not block a working ingest.
 - **Open-Meteo's forecast API only keeps ~30 days.** `WeatherClient` uses the
   ERA5 archive for older dates and retries the archive when the forecast returns
   a 200 with 24 nulls. This is not cosmetic: without it the score silently falls
@@ -227,11 +240,30 @@ the country allowlist.
 - **`docker compose down` does not delete data**, but `down -v` deletes the
   Postgres volume. The ingested events in `fire_events` live there and nowhere
   else; losing the volume means re-running the backfill.
-- **Static assets are cache-busted with `?v=N`.** After editing `app.js` or
-  `style.css`, bump `N` in every HTML page that links the asset
-  (`static/index.html`, `stats.html`, `forecast.html`, `sources.html`), otherwise
-  the browser keeps serving the cached copy and the change appears to have no
-  effect.
+- **Static assets are cache-busted with `?v=N`.** After editing `style.css` or
+  `common.js`, bump `N` in every HTML page that links it (`static/index.html`,
+  `stats.html`, `forecast.html`, `sources.html`); after editing `app.js`,
+  `stats.js` or `forecast.js`, bump it in its own page. Otherwise the browser
+  keeps serving the cached copy and the change appears to have no effect. The
+  page shells themselves are served with `Cache-Control: no-cache`.
+- **No CDN, no inline scripts.** The CSP is `script-src 'self'` and
+  `img-src 'self' data: <tile hosts>`; Leaflet, its plugins and the fonts are
+  vendored. A `<script src="https://...">`, an inline `<script>` or an
+  `onclick=` attribute is blocked by the browser, and `test_api.py` fails on
+  them. A new tile provider only needs `MAP_TILE_URL`/`MAP_LABELS_URL`:
+  `tile_host_source()` adds its origin to the CSP.
+- **The base map is Esri Dark Gray Canvas, configured from the server.** CARTO
+  dark tiles now return "API KEY REQUIRED" and Stadia answers 401 without a key.
+  The pages read the tile template from `GET /api/v1/meta`; do not hardcode a
+  provider in JS.
+- **Province names are resolved against the INE catalogue at geocoding time.**
+  Nominatim has no fixed field for the Spanish province: Navarra only has its
+  merindades (Iruñerria, Pirinioak) in `state_district`/`county`, Madrid and
+  Murcia only the community, and bilingual provinces come as `Alacant /
+  Alicante`. `_parse` takes the first of province > state_district > county >
+  state that `first_known_province` recognises, stores the canonical
+  `PROVINCES` name and `province_code`. Without it the statistics showed 60
+  "provinces". Rows written before this need `runner normalize-provinces`.
 - **The dashboard has no manual ingest UI.** `POST /api/v1/fire/ingest` remains
   for automation, but the "Nueva Ingesta" button, modal and submit handler were
   removed deliberately. Do not reintroduce a browser path that launches FIRMS
@@ -305,9 +337,21 @@ the country allowlist.
   went from 6 stored records to 50 available (31 of them `high`). Re-running
   the refresh is the entire point.
 - **Auth: one shared API key, exchanged for a session cookie.** The browser
-  never holds the key. `require_api_key`
-  guards `POST /auth/login`; `require_session` guards `/dashboard` and every
-  `/api/v1/fire/*` route.
+  never holds the key. `require_api_key` guards `POST /auth/login`;
+  `require_session` guards every `/api/v1/fire/*` route (401);
+  `require_page_session` guards the HTML pages and answers 303 to `/login`;
+  `require_session_or_api_key` guards `POST /api/v1/fire/ingest` so automation
+  can call it with `X-API-Key`.
+- **Logout revokes the token server-side, in memory.** Sessions carry a `jti`;
+  `revoke_session` stores it until the token would expire anyway. The store is
+  per process: an API restart forgets revocations (tokens still expire after
+  `SESSION_MAX_AGE`), and several uvicorn workers would not share it. Rotate
+  `SESSION_SECRET` to invalidate every session at once.
+- **The client IP is `request.client.host`, never a raw `X-Forwarded-For`.**
+  Trusting the header let anyone reset the login throttle by changing it on each
+  attempt. Behind a proxy, uvicorn's `--proxy-headers` rewrites the client
+  address only for `FORWARDED_ALLOW_IPS`; set it to the proxy's IP, never `*`
+  while port 8000 is reachable directly.
 - **The login throttle runs before the credential check.** `RateLimiter` is a
   dependency declared ahead of `require_api_key` (5 attempts/min per client),
   so a blocked caller never reaches the key comparison. Reordering the
@@ -328,10 +372,10 @@ the country allowlist.
   `write` for those files; strip the BOM if you must use the shell.
 - **`/static` is behind the session middleware, and `login.html` must stay
   self-contained.** Starlette's `mount()` has no per-mount `dependencies`
-  parameter, so `guard_static_assets` is a middleware. Because the login page
-  can no longer fetch `/static/style.css`, it inlines the CSS variables it
-  needs. If you restyle the login page, keep it self-contained or you will
-  reintroduce the bypass by making it depend on protected assets again.
+  parameter, so `guard_static_assets` is a middleware. The login page inlines
+  its CSS and may only load from `/public` (its script, fonts, favicon), which is
+  the one public mount. Never move anything from `static/` to `public/` to "fix"
+  the login page: whatever lives in `public/` is readable without a session.
 - **`/static/index.html` must never be publicly reachable.** Serving the
   dashboard shell without auth reduces the gate to a client-side JS redirect,
   which anyone bypasses by disabling JavaScript.

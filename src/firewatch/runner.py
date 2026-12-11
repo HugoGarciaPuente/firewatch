@@ -13,6 +13,7 @@ necesidad de levantar la API HTTP:
     province-weather : descargar la serie diaria de Open-Meteo por provincia
     forecast  : predecir el siguiente día UTC para las 52 provincias (o bucle)
     purge-out-of-scope : borrar focos guardados fuera de FIREWATCH_COUNTRY_CODES
+    normalize-provinces: unificar los nombres de provincia guardados con el catálogo INE
 
 Uso:
     python -m firewatch.runner ingest  [--bbox S,W,N,E] [--date AAAA-MM-DD] [--dry-run]
@@ -25,6 +26,7 @@ Uso:
     python -m firewatch.runner province-weather [--start-date D] [--end-date D]
     python -m firewatch.runner forecast [--date AAAA-MM-DD] [--model RUTA] [--loop] [--dry-run]
     python -m firewatch.runner purge-out-of-scope [--dry-run]
+    python -m firewatch.runner normalize-provinces [--dry-run]
 
 Flujo E2E típico (en dos terminales):
     terminal 1:  python -m firewatch.runner process
@@ -49,10 +51,15 @@ from firewatch.services.processing import (
     _ensure_table,
     consume_and_process,
     create_consumer,
+    normalize_stored_provinces,
     purge_out_of_scope,
 )
 
 logger = logging.getLogger("firewatch.runner")
+
+# Un producto FIRMS cuyo último día publicado tiene más de estos días de retraso
+# se considera muerto: NRT publica en horas, no en días.
+SOURCE_STALE_DAYS = 3
 
 # Política de reintentos para el refresco de FIRMS. Perder una ejecución congela
 # silenciosamente el conjunto de datos, por lo que los fallos transitorios se
@@ -214,6 +221,9 @@ def refresh_once(
     start = end - timedelta(days=max(0, days - 1))
     logger.info("Window %s .. %s", start, end)
 
+    if not _source_is_current(client, end):
+        return 1
+
     producer = None
     total = 0
     failed = 0
@@ -254,6 +264,55 @@ def refresh_once(
         )
         return 1
     return 0
+
+
+def _source_is_current(client, today: date) -> bool:
+    """
+    Comprueba que el producto FIRMS configurado sigue publicando.
+
+    La API de área responde 200 con cero filas para un producto que ya no se
+    actualiza, así que sin esta comprobación el refresco "termina bien" cada 30
+    minutos mientras el dataset se congela. Si la consulta de disponibilidad
+    falla, se sigue adelante: es una salvaguarda, no un requisito.
+    """
+    coverage_fn = getattr(client, "coverage", None)
+    source = getattr(client, "source", None)
+    if coverage_fn is None or not source:
+        return True
+    try:
+        coverage = coverage_fn()
+    except Exception as exc:  # red, cuota, formato
+        logger.warning("Could not check FIRMS availability for %s: %s", source, exc)
+        return True
+
+    window = coverage.get(source)
+    if window is None:
+        logger.error(
+            "FIRMS does not list %s in data_availability. Available: %s",
+            source,
+            ", ".join(sorted(coverage)) or "none",
+        )
+        return False
+
+    last = window[1]
+    if (today - last).days > SOURCE_STALE_DAYS:
+        alternatives = sorted(
+            name
+            for name, (_, newest) in coverage.items()
+            if name.startswith("VIIRS") and name.endswith("_NRT")
+            and (today - newest).days <= SOURCE_STALE_DAYS
+        )
+        logger.error(
+            "FIRMS product %s stopped publishing on %s (%d days ago): the refresh "
+            "would only fetch empty days. Set NASA_FIRMS_SOURCE to a current "
+            "product, e.g. %s.",
+            source,
+            last.isoformat(),
+            (today - last).days,
+            ", ".join(alternatives) or "one listed in data_availability",
+        )
+        return False
+    return True
 
 
 def _fetch_with_retry(client: FirmsClient, label: str, bbox: str, day: str, retries: int):
@@ -1080,6 +1139,26 @@ def _forecast_once(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_normalize_provinces(args: argparse.Namespace) -> int:
+    """
+    Unifica ``locality.province`` de los focos ya guardados con el catálogo INE.
+
+    El geocodificador ya resuelve la provincia al escribir; este comando corrige
+    el histórico anterior (merindades navarras, nombres bilingües). Es
+    idempotente y no llama a Nominatim.
+    """
+    import psycopg2
+
+    conn = psycopg2.connect(settings.POSTGRES_DSN)
+    try:
+        changed = normalize_stored_provinces(conn, dry_run=args.dry_run)
+    finally:
+        conn.close()
+    verb = "would be renamed" if args.dry_run else "renamed"
+    logger.info("Provinces: %d row(s) %s to the INE catalogue name.", changed, verb)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="firewatch",
@@ -1375,6 +1454,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Contar las filas afectadas sin borrarlas",
     )
     p_purge.set_defaults(func=cmd_purge_out_of_scope)
+
+    p_normalize = sub.add_parser(
+        "normalize-provinces",
+        help="Unificar los nombres de provincia guardados con el catálogo INE (sin red)",
+    )
+    p_normalize.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Contar las filas afectadas sin modificarlas",
+    )
+    p_normalize.set_defaults(func=cmd_normalize_provinces)
 
     return parser
 

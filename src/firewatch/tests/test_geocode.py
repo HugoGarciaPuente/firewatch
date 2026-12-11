@@ -96,6 +96,42 @@ def test_state_district_is_the_province_when_province_is_absent():
     assert loc["community"] == "Extremadura"
 
 
+def test_spanish_province_is_resolved_against_the_ine_catalogue():
+    """Navarra has no `province`: its merindad must not become a 53rd province."""
+    payload = {
+        "display_name": "Huarte, Iruñerria, Navarra, España",
+        "address": {
+            "town": "Huarte",
+            "state_district": "Iruñerria",
+            "county": "Iruñerria",
+            "state": "Navarra",
+            "country": "España",
+            "country_code": "es",
+        },
+    }
+    client = _client(lambda request: httpx.Response(200, json=payload))
+    loc = client.get_location(42.83, -1.59)
+    assert loc["province"] == "Navarra"
+    assert loc["province_code"] == "31"
+    assert loc["community"] == "Navarra"
+
+
+def test_spanish_bilingual_province_uses_the_catalogue_name():
+    payload = {
+        "display_name": "Alacant / Alicante, España",
+        "address": {
+            "city": "Alacant / Alicante",
+            "county": "l'Alacantí",
+            "province": "Alacant / Alicante",
+            "state": "Comunitat Valenciana",
+            "country_code": "es",
+        },
+    }
+    client = _client(lambda request: httpx.Response(200, json=payload))
+    loc = client.get_location(38.378, -0.542)
+    assert (loc["province"], loc["province_code"]) == ("Alicante", "03")
+
+
 def test_uses_county_over_state_for_french_departments():
     """France: `county` is the département (Ariège), `state` the region (Occitanie)."""
     payload = {

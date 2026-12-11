@@ -17,6 +17,7 @@ depender de geometrías administrativas.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Optional
@@ -163,6 +164,13 @@ PROVINCE_ALIASES: dict[str, str] = {
     "Bizkaia": "48",
     "Zamora": "49",
     "Zaragoza": "50",
+    # Formas de Nominatim: en las comunidades uniprovinciales no hay campo
+    # ``province`` y el único nombre disponible es el de la comunidad.
+    "Comunidad de Madrid": "28",
+    "Región de Murcia": "30",
+    "Principado de Asturias": "33",
+    "Comunidad Foral de Navarra": "31",
+    "Nafarroa": "31",
 }
 
 PROVINCE_CODES: tuple[str, ...] = tuple(PROVINCES)
@@ -193,7 +201,35 @@ def normalize_province(name: Optional[str]) -> Optional[str]:
     """
     if not name:
         return None
-    return _ALIAS_BY_KEY.get(_key(name))
+    code = _ALIAS_BY_KEY.get(_key(name))
+    if code:
+        return code
+    # Nominatim escribe las provincias bilingües como ``Alacant / Alicante`` o
+    # ``Navarra - Nafarroa``; basta con que una de las dos formas sea conocida.
+    for part in _BILINGUAL_SEPARATOR.split(str(name)):
+        code = _ALIAS_BY_KEY.get(_key(part))
+        if code:
+            return code
+    return None
+
+
+_BILINGUAL_SEPARATOR = re.compile(r"\s*/\s*|\s+-\s+")
+
+
+def first_known_province(*candidates: Optional[str]) -> Optional[str]:
+    """Código INE del primer candidato que sea una provincia real.
+
+    Nominatim no tiene un campo fijo para la provincia española: en Navarra
+    ``state_district`` es la merindad (Iruñerria, Pirinioak) y la provincia solo
+    aparece como comunidad. Recorrer los candidatos en orden y quedarse con el
+    primero que el catálogo reconoce evita que una comarca se cuente como una
+    provincia más en las estadísticas.
+    """
+    for candidate in candidates:
+        code = normalize_province(candidate)
+        if code:
+            return code
+    return None
 
 
 def province_name(code: str) -> Optional[str]:

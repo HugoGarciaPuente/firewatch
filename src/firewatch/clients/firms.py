@@ -18,7 +18,8 @@ from __future__ import annotations
 import csv
 import io
 import logging
-from typing import Dict, List, Optional
+from datetime import date as Date
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 
@@ -117,3 +118,26 @@ class FirmsClient:
             return []
         reader = csv.DictReader(io.StringIO(text))
         return list(reader)
+
+    def coverage(self) -> Dict[str, Tuple[Date, Date]]:
+        """
+        Ventana de fechas que FIRMS tiene publicada para cada producto.
+
+        Fuente de verdad: ``/api/data_availability``. Existe porque un producto
+        puede dejar de publicarse sin que la API de área dé error: responde días
+        vacíos con 200. Así se congeló el dataset cuando VIIRS_SNPP_NRT dejó de
+        actualizarse el 2026-11-02 y el refresco siguió "funcionando" sin datos.
+        """
+        url = f"{self.base_url}/data_availability/csv/{self.api_key}/all"
+        response = self._client.get(url, timeout=30.0)
+        response.raise_for_status()
+        result: Dict[str, Tuple[Date, Date]] = {}
+        for row in csv.DictReader(io.StringIO(response.text.strip())):
+            try:
+                result[row["data_id"].strip()] = (
+                    Date.fromisoformat(row["min_date"].strip()),
+                    Date.fromisoformat(row["max_date"].strip()),
+                )
+            except (KeyError, ValueError, AttributeError):
+                continue
+        return result

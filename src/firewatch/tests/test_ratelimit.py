@@ -91,14 +91,16 @@ def test_uses_the_peer_address_when_there_is_no_proxy():
     assert client_address(_FakeRequest(host="198.51.100.5")) == "198.51.100.5"
 
 
-def test_prefers_the_left_most_forwarded_entry():
-    """Behind a proxy every visitor shares one peer address.
+def test_ignores_a_client_supplied_forwarded_header():
+    """Regression: the raw X-Forwarded-For header used to pick the bucket.
 
-    Without this, a single noisy client would exhaust the bucket for everyone
-    behind the same reverse proxy.
+    Any caller can send it, so rotating its value gave a fresh bucket on every
+    attempt and turned the throttle into a no-op. Trusted proxies are handled by
+    uvicorn (--proxy-headers + FORWARDED_ALLOW_IPS), which rewrites client.host.
     """
-    request = _FakeRequest(host="10.0.0.1", forwarded="203.0.113.7, 10.0.0.1")
-    assert client_address(request) == "203.0.113.7"
+    first = _FakeRequest(host="198.51.100.5", forwarded="203.0.113.7")
+    second = _FakeRequest(host="198.51.100.5", forwarded="203.0.113.8")
+    assert client_address(first) == client_address(second) == "198.51.100.5"
 
 
 def test_tolerates_a_missing_client():
@@ -135,3 +137,16 @@ def test_successful_login_after_limit_is_also_blocked(client, api_key):
 
     r = client.post("/auth/login", headers={"X-API-Key": api_key})
     assert r.status_code == 429, "the limiter must apply to valid keys as well"
+
+
+def test_rotating_a_forged_forwarded_header_does_not_reset_the_limit(client):
+    """End-to-end version of the spoofing regression: a fresh X-Forwarded-For
+    on every attempt used to mean a fresh bucket on every attempt."""
+    statuses = [
+        client.post(
+            "/auth/login",
+            headers={"X-API-Key": "wrong", "X-Forwarded-For": f"203.0.113.{i}"},
+        ).status_code
+        for i in range(12)
+    ]
+    assert 429 in statuses, f"spoofed addresses bypassed the limiter: {statuses}"
