@@ -11,3 +11,4 @@
 # `pip install -r requirements.txt` must keep working for the host CLI.
 
 -r requirements/api.txt
+-r requirements/processing.txt

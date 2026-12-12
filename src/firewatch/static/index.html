@@ -15,7 +15,7 @@
   <link rel="preload" href="/public/fonts/barlow-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="/static/vendor/leaflet.markercluster/MarkerCluster.css">
-  <link rel="stylesheet" href="/static/style.css?v=25">
+  <link rel="stylesheet" href="/static/style.css?v=27">
 </head>
 <body>
   <a class="skip-link" href="#rail">Saltar a los filtros</a>
@@ -55,6 +55,7 @@
           <span class="legend-item"><span class="swatch lvl-high"></span>Alto</span>
           <span class="legend-item"><span class="swatch lvl-moderate"></span>Moderado</span>
           <span class="legend-item"><span class="swatch lvl-low"></span>Bajo</span>
+          <span class="legend-item"><span class="swatch swatch-news"></span>En prensa</span>
         </div>
       </div>
       <div class="map-status" id="map-status" hidden></div>
@@ -86,7 +87,7 @@
           <div><dt><span class="swatch lvl-moderate"></span>Moderado</dt><dd id="kpi-moderate">0</dd></div>
           <div><dt><span class="swatch lvl-low"></span>Bajo</dt><dd id="kpi-low">0</dd></div>
         </dl>
-        <p class="signature-foot">Riesgo heurístico por foco: brillo del satélite, humedad del combustible y viento. <a href="/sources#riesgo">Cómo se calcula</a></p>
+        <p class="signature-foot">Riesgo por foco: probabilidad de incendio forestal confirmado, ajustada con EFFIS. <a href="/sources#riesgo">Cómo se calcula</a></p>
       </section>
 
       <section class="rail-section" aria-labelledby="calendar-title">
@@ -142,6 +143,10 @@
             <option value="moderate">Moderado</option>
             <option value="low">Bajo</option>
           </select>
+          <label class="check" for="filter-news">
+            <input type="checkbox" id="filter-news" name="news">
+            Con noticia
+          </label>
         </div>
         <div id="events-list" class="events-list">
           <div class="placeholder">Cargando focos…</div>
@@ -152,7 +157,7 @@
 
   <script src="/static/vendor/leaflet/leaflet.js"></script>
   <script src="/static/vendor/leaflet.markercluster/leaflet.markercluster.js"></script>
-  <script src="/static/common.js?v=4"></script>
-  <script src="/static/app.js?v=25"></script>
+  <script src="/static/common.js?v=5"></script>
+  <script src="/static/app.js?v=29"></script>
 </body>
 </html>

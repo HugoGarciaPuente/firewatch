@@ -11,6 +11,14 @@
 #   backup  pg_dump diario a ./backups con retención
 # Ver deploy/ y la sección "Despliegue" del README.
 
+# Logs de Docker con rotación: sin ella, json-file crece sin límite y un worker
+# que repite un error llena el disco del servidor.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 x-app-env: &app-env
   env_file:
     - .env
@@ -18,14 +26,25 @@ x-app-env: &app-env
     # La comunicación entre contenedores sobreescribe los valores de host de .env.
     KAFKA_BOOTSTRAP_SERVERS: firewatch-kafka:29092
     POSTGRES_DSN: postgresql://${POSTGRES_USER:-firewatch}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-firewatch}
+    # Los workers tocan este fichero en cada ciclo; su healthcheck lo lee.
+    FIREWATCH_HEARTBEAT: /tmp/firewatch-heartbeat
   restart: unless-stopped
+  logging: *logging
   networks: [firewatch]
+
+# Healthcheck de los workers (sin HTTP): latido de hace menos de 2 ciclos + 15 min.
+x-worker-health: &worker-health
+  interval: 1m
+  timeout: 10s
+  retries: 2
+  start_period: 15m
 
 services:
   postgres:
     image: postgis/postgis:16-3.4
     container_name: firewatch-postgres
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-firewatch}
       POSTGRES_USER: ${POSTGRES_USER:-firewatch}
@@ -47,6 +66,7 @@ services:
     image: apache/kafka:3.9.0
     container_name: firewatch-kafka
     restart: unless-stopped
+    logging: *logging
     ports:
       # Acceso exclusivo desde el host (CLI, herramientas locales).
       - "127.0.0.1:9092:9092"
@@ -86,6 +106,7 @@ services:
     image: firewatch:api
     container_name: firewatch-api
     <<: *app-env
+    mem_limit: 512m
     ports:
       # Puerto publicado en loopback. Configurable mediante API_PORT en .env (ej. 8080).
       - "127.0.0.1:${API_PORT:-8000}:8000"
@@ -112,6 +133,12 @@ services:
     image: firewatch:processing
     container_name: firewatch-processor
     <<: *app-env
+    mem_limit: 512m
+    healthcheck:
+      <<: *worker-health
+      # El consumidor late en cada poll (cada segundo como mucho, ~30 s con un
+      # lote de 25 geocodificaciones): 5 min de intervalo nominal.
+      test: ["CMD", "python", "-m", "firewatch.heartbeat", "--interval-minutes", "5"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -119,6 +146,36 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
+    volumes:
+      - app_logs:/app/logs
+    networks: [firewatch]
+
+  # Contraste con prensa: episodios de focos -> Google News RSS -> fire_news.
+  # Misma imagen que el processor (psycopg2 + httpx); no consume Kafka.
+  news:
+    build:
+      context: .
+      target: processing
+    image: firewatch:processing
+    container_name: firewatch-news
+    <<: *app-env
+    mem_limit: 256m
+    healthcheck:
+      <<: *worker-health
+      test: ["CMD", "python", "-m", "firewatch.heartbeat", "--interval-minutes", "${NEWS_INTERVAL_MINUTES:-60}"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    command:
+      - python
+      - -m
+      - firewatch.runner
+      - news
+      - --loop
+      - --interval-minutes
+      - ${NEWS_INTERVAL_MINUTES:-60}
     volumes:
       - app_logs:/app/logs
     networks: [firewatch]
@@ -134,6 +191,12 @@ services:
     image: firewatch:forecast
     container_name: firewatch-forecast
     <<: *app-env
+    mem_limit: 1g
+    healthcheck:
+      <<: *worker-health
+      # Late solo tras un pronóstico escrito: dos ciclos fallidos seguidos lo
+      # marcan unhealthy (Open-Meteo caído, artefacto ausente).
+      test: ["CMD", "python", "-m", "firewatch.heartbeat", "--interval-minutes", "${FORECAST_INTERVAL_MINUTES:-180}"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -160,6 +223,10 @@ services:
     image: firewatch:acquisition
     container_name: firewatch-refresh
     <<: *app-env
+    mem_limit: 256m
+    healthcheck:
+      <<: *worker-health
+      test: ["CMD", "python", "-m", "firewatch.heartbeat", "--interval-minutes", "${REFRESH_INTERVAL_MINUTES:-30}"]
     depends_on:
       kafka:
         condition: service_healthy
@@ -184,6 +251,7 @@ services:
     container_name: firewatch-caddy
     profiles: [production]
     restart: unless-stopped
+    logging: *logging
     environment:
       DOMAIN: ${DOMAIN:-localhost}
     ports:
@@ -208,6 +276,7 @@ services:
     container_name: firewatch-backup
     profiles: [production]
     restart: unless-stopped
+    logging: *logging
     entrypoint: ["/bin/sh", "/deploy/backup.sh"]
     environment:
       PGHOST: postgres

@@ -1,30 +1,35 @@
 # FireWatch
 
-Sistema de monitorización de incendios forestales en España. Descarga anomalías térmicas de satélite desde NASA FIRMS, les añade datos meteorológicos de Open-Meteo (de la fecha y hora de cada foco), calcula un índice de riesgo para cada foco y lo muestra en un mapa web.
+Sistema de monitorización de incendios forestales en España. Descarga anomalías térmicas de satélite desde NASA FIRMS, estima para cada foco la probabilidad de que sea un incendio forestal confirmado, lo contrasta con las noticias publicadas y lo muestra en un mapa web junto a un pronóstico provincial a 24 h.
 
 ## Cómo funciona
 
 ```
-NASA FIRMS -> ingesta -> Kafka -> procesador (+ Open-Meteo) -> PostgreSQL/PostGIS -> API FastAPI + dashboard
+NASA FIRMS -> ingesta -> Kafka -> procesador (+ Open-Meteo, Nominatim) -> PostgreSQL/PostGIS -> API FastAPI + dashboard
+                                                       Google News -> news ---^
+                                         Open-Meteo -> forecast (modelo ML) ---^
 ```
 
 1. El servicio de ingesta pide a FIRMS los focos de las últimas fechas y los publica en un topic de Kafka.
-2. El procesador los consume, consulta temperatura, humedad y viento para la fecha y hora del sobrevuelo, calcula el riesgo y guarda el resultado en PostGIS.
-3. La API expone los datos y sirve un dashboard con Leaflet: un mapa de focos agrupados por cercanía, un calendario para elegir el día (también con las flechas ← y →), la ficha de cada foco y una descarga en CSV.
+2. El procesador los consume, les pone municipio y provincia, guarda la meteorología del sobrevuelo como contexto, calcula la probabilidad de incendio y lo escribe en PostGIS.
+3. El servicio `news` agrupa los focos de un municipio en días seguidos (un episodio) y busca en Google News las noticias que nombran ese municipio esos días.
+4. La API expone los datos y sirve un dashboard con Leaflet: un mapa de focos agrupados por cercanía, un calendario para elegir el día (también con las flechas ← y →), la ficha de cada foco con sus noticias y una descarga en CSV.
 
-La ficha de un foco reúne lo que publica FIRMS (hora del paso del satélite, potencia radiativa en MW, confianza, día o noche, satélite) y la meteorología con la que se puntuó. La URL guarda el día, el filtro y el foco seleccionado (`/dashboard?date=2026-12-10&focus=42.32871,0.59337`), así que un enlace copiado abre la misma vista. No hay mapa de calor: sobre puntos aislados sugería áreas afectadas que nadie ha medido.
+La ficha de un foco reúne lo que publica FIRMS (hora del paso del satélite, potencia radiativa en MW, confianza, día o noche, satélite), su contexto (focos a menos de 2 km ese día, días con focos en el mismo punto) y la meteorología del paso. Si la prensa ha publicado algo de ese incendio, la ficha y el popup enlazan las noticias; los focos con noticia llevan un aro claro en el mapa y el filtro «Con noticia» deja solo esos. La URL guarda el día, el filtro y el foco seleccionado (`/dashboard?date=2026-12-10&focus=42.32871,0.59337`), así que un enlace copiado abre la misma vista. No hay mapa de calor: sobre puntos aislados sugería áreas afectadas que nadie ha medido.
 
-El consumidor confirma el offset de Kafka solo después del `commit` en PostgreSQL. Si PostgreSQL se reinicia, reintenta con una conexión nueva el mismo mensaje; si no puede recuperarse, termina con error para que Docker lo reinicie. La ingesta manual ya no está en el dashboard: `POST /api/v1/fire/ingest` queda para automatización.
+El consumidor confirma el offset de Kafka solo después del `commit` en PostgreSQL. Si PostgreSQL se reinicia, reintenta con una conexión nueva el mismo mensaje; si no puede recuperarse, termina con error para que Docker lo reinicie. La API solo lee: la ingesta es el servicio `refresh` o la CLI.
 
 Desde el dashboard se accede a `/stats`, una sección de estadísticas agregadas por provincia y municipio, con filtros de periodo (último día, semana, mes o año, una fecha concreta o un rango) y de provincia, distribución de riesgo, evolución diaria y rankings de focos.
 
 También se accede a `/forecast`, una sección independiente con su propio mapa Leaflet: cada provincia se colorea según la probabilidad calibrada de incendio confirmado ≥10 ha para el día objetivo, y la barra lateral ordena las 52 provincias por score crudo.
 
-La última sección, `/sources`, enumera las APIs y datos externos (NASA FIRMS, EFFIS, Open-Meteo, Nominatim/OpenStreetMap, INE y la cartografía base), explica el cálculo heurístico del riesgo de un foco y el modelo ML a 24 h, recuerda las limitaciones (puntos, no perímetros; probabilidad, no alerta oficial), muestra el estado del servicio en vivo y resume la política de privacidad (sin analítica ni terceros; una única cookie técnica, y solo en modo privado).
+La última sección, `/sources`, enumera las APIs y datos externos (NASA FIRMS, EFFIS, Open-Meteo, Nominatim/OpenStreetMap, INE y la cartografía base), explica el modelo del riesgo de un foco, cómo se buscan las noticias y el modelo ML a 24 h, recuerda las limitaciones (puntos, no perímetros; probabilidad, no alerta oficial), muestra el estado del servicio en vivo y resume la política de privacidad (sin analítica ni terceros; una única cookie técnica, y solo en modo privado).
 
-El riesgo es un score de 0 a 1 que combina la temperatura de brillo del satélite, el viento y la humedad del combustible fino (fórmula de Simard). Se clasifica en `low`, `moderate`, `high` o `extreme`.
+El riesgo de un foco es la probabilidad estimada de que forme parte de un incendio forestal confirmado por EFFIS de 10 ha o más. Es una regresión logística ajustada con los focos de 2026 (`python -m firewatch.ml.detection`) sobre la potencia radiativa, los focos vecinos del mismo día, la persistencia del punto en los 60 días anteriores (las industrias y antorchas arden a diario y nunca son incendio) y el paso nocturno. En validación separa mucho mejor que el índice anterior de brillo, viento y humedad (ROC 0,83 frente a 0,57); el informe está en `reports/detection_score.md`. Se clasifica en `low` (< 25 %), `moderate`, `high` o `extreme` (≥ 75 %).
 
-El clima se pide para el día del foco y, cuando FIRMS da `acq_time`, para la hora del sobrevuelo (UTC): un foco nocturno se puntúa con la noche, no con el máximo de la tarde. Si no hay hora, se usan los extremos del día (máxima temperatura, mínima humedad y máximo viento). Para fechas fuera de la ventana de previsión de Open-Meteo (~30 días) se consulta su archivo ERA5, con las mismas variables horarias.
+El contraste con prensa no confirma nada: una noticia que nombra el municipio esos días es contexto enlazado a su fuente, y su ausencia no descarta un incendio. Se descartan fuegos artificiales, planes de prevención, incendios domésticos y medios de otros países; los episodios recientes se vuelven a buscar cada hora mientras la prensa publica.
+
+El clima se pide para el día del foco y, cuando FIRMS da `acq_time`, para la hora del sobrevuelo (UTC): un foco nocturno se describe con la noche, no con el máximo de la tarde. Si no hay hora, se usan los extremos del día (máxima temperatura, mínima humedad y máximo viento). Para fechas fuera de la ventana de previsión de Open-Meteo (~30 días) se consulta su archivo ERA5, con las mismas variables horarias.
 
 Los focos se piden al producto `VIIRS_NOAA20_NRT`. El histórico hasta el 2 de noviembre de 2026 viene de `VIIRS_SNPP_NRT`, que dejó de publicar ese día; `runner daily` comprueba en cada vuelta la disponibilidad del producto configurado y falla con un mensaje claro (y la lista de productos vigentes) si lleva más de 3 días sin datos, en lugar de dar por buena una ingesta vacía.
 
@@ -34,12 +39,13 @@ Los datos de FIRMS son puntos (centros de píxel), no perímetros de incendio, a
 
 ## Estructura
 
-Hay cuatro servicios propios y dos de infraestructura, todos en `docker-compose.yml`. Los cuatro propios salen del mismo `Dockerfile` con distintos targets, y cada uno instala solo las dependencias que necesita (`requirements/`). Por ejemplo, la imagen de ingesta no lleva `psycopg2`, así que no puede escribir en la base de datos aunque alguien lo intente.
+Hay cinco servicios propios y dos de infraestructura, todos en `docker-compose.yml`. Los propios salen del mismo `Dockerfile` con cuatro targets, y cada uno instala solo las dependencias que necesita (`requirements/`). Por ejemplo, la imagen de ingesta no lleva `psycopg2`, así que no puede escribir en la base de datos aunque alguien lo intente.
 
 | Servicio | Qué hace |
 |---|---|
 | `refresh` | Bucle de ingesta FIRMS -> Kafka (cada 30 min) |
 | `processor` | Kafka -> cálculo de riesgo -> PostGIS |
+| `news` | Contraste de los episodios de focos con Google News (cada hora, últimos 7 días) |
 | `forecast` | Worker que regenera `fire_predictions` cada 3 h con el modelo ML |
 | `api` | FastAPI, dashboard, estadísticas y mapa de pronóstico (puerto 8080, solo en localhost) |
 | `kafka` | Broker en modo KRaft, sin ZooKeeper |
@@ -52,11 +58,13 @@ Código:
 ```
 src/firewatch/
 ├── config.py        # configuración y bounding boxes
-├── runner.py        # CLI (ingest, backfill, daily, process, labels, panel, province-weather, ...)
-├── clients/         # FIRMS, EFFIS, Open-Meteo (caché por celda 0.25° y fecha), Nominatim
-├── services/        # ingestion, processing, risk, labels, provinces, panel, forecast
-├── ml/              # features, métricas, entrenamiento e inferencia del modelo a 24 h
-├── api/             # app FastAPI, endpoints, esquemas, conexión a BD, autenticación, rate limit
+├── runner.py        # CLI (ingest, backfill, daily, process, news, migrate, rescore, forecast, ...)
+├── heartbeat.py     # latido de los workers para su healthcheck
+├── db/              # migraciones versionadas del esquema y tabla de provincias
+├── clients/         # FIRMS, EFFIS, Open-Meteo (caché por celda 0.25° y fecha), Nominatim, Google News
+├── services/        # ingestion, processing, risk (+ coeficientes), news, labels, provinces, panel, forecast
+├── ml/              # modelo de focos (detection), índices FWI, features, entrenamiento e inferencia a 24 h
+├── api/             # app FastAPI, routes/ (un router por dominio), esquemas, BD, autenticación, rate limit
 ├── static/          # páginas protegidas: dashboard, estadísticas, pronóstico, fuentes (+ Leaflet en vendor/)
 ├── public/          # lo único servido sin sesión: script del login, tipografías, favicon y página 404
 └── tests/
@@ -104,6 +112,8 @@ La contraseña de Postgres solo se aplica la primera vez que se crea el volumen.
 docker compose logs -f refresh       # logs de la ingesta
 docker compose logs -f processor     # logs del procesador
 docker compose logs -f forecast      # logs del worker de pronóstico
+docker compose logs -f news          # logs del contraste con prensa
+docker compose ps                    # estado y healthcheck (latido) de cada servicio
 docker compose build api && docker compose up -d api   # reconstruir un servicio
 docker compose down                  # parar conservando los datos
 ```
@@ -145,11 +155,16 @@ python -m firewatch.runner enrich-detections --start-date 2026-07-01 --end-date 
 python -m firewatch.runner purge-out-of-scope --dry-run
 python -m firewatch.runner purge-out-of-scope
 
-# Unificar los nombres de provincia guardados con el catálogo INE (sin red, idempotente).
-# Corrige filas antiguas con nombres bilingües ("Alacant / Alicante") o con la
-# merindad navarra en lugar de "Navarra".
-python -m firewatch.runner normalize-provinces --dry-run
-python -m firewatch.runner normalize-provinces
+# Aplicar las migraciones pendientes (los servicios también lo hacen al arrancar)
+python -m firewatch.runner migrate
+
+# Recalcular contexto (grupo, persistencia) y probabilidad de todos los focos,
+# p. ej. tras reajustar el modelo con python -m firewatch.ml.detection
+python -m firewatch.runner rescore
+
+# Contrastar con prensa un rango de fechas (sin fechas: los últimos 7 días).
+# Una búsqueda cada 6 s; si Google limita, para y la siguiente vuelta retoma.
+python -m firewatch.runner news --start-date 2026-06-01 --end-date 2026-09-30
 
 # Panel provincia-día para el modelo (necesita Postgres)
 python -m firewatch.runner panel --start-date 2017-01-01 --end-date 2026-10-25 --min-area-ha 10 --output data/panel_province_day.csv
@@ -278,7 +293,7 @@ polígonos son límites administrativos, no perímetros de incendio.
 
 ### API
 
-Salvo `/`, `/health`, `/health/db`, `/robots.txt`, `/login`, `/auth/*` y `/public/*`, todo requiere sesión. Las páginas sin sesión redirigen a `/login` (303); las rutas `/api/v1/*` responden 401. Con `PUBLIC_ACCESS=true` (ver [Despliegue](#despliegue-en-producción)) las páginas y la API de lectura quedan abiertas y solo la ingesta sigue pidiendo clave. La API de lectura admite `API_RATE_LIMIT` peticiones por minuto y cliente (240 por defecto) y responde 429 con `Retry-After` al pasarse. Los parámetros inválidos (fecha mal formada, `bbox` fuera de rango, nivel de riesgo desconocido) devuelven 422, y una caída de PostgreSQL devuelve 503 sin detalles internos.
+Salvo `/`, `/health`, `/health/db`, `/robots.txt`, `/login`, `/auth/*` y `/public/*`, todo requiere sesión. Las páginas sin sesión redirigen a `/login` (303); las rutas `/api/v1/*` responden 401. Con `PUBLIC_ACCESS=true` (ver [Despliegue](#despliegue-en-producción)) las páginas y la API de lectura quedan abiertas. La API no tiene rutas de escritura. La API de lectura admite `API_RATE_LIMIT` peticiones por minuto y cliente (240 por defecto) y responde 429 con `Retry-After` al pasarse. Los parámetros inválidos (fecha mal formada, `bbox` fuera de rango, nivel de riesgo desconocido) devuelven 422, y una caída de PostgreSQL devuelve 503 sin detalles internos.
 
 | Endpoint | Descripción |
 |---|---|
@@ -288,8 +303,8 @@ Salvo `/`, `/health`, `/health/db`, `/robots.txt`, `/login`, `/auth/*` y `/publi
 | `GET /api/v1/fire/dates` | Fechas con datos, con total y riesgo máximo de cada una |
 | `GET /api/v1/fire/locality-stats` | Agregación por provincia y municipio; filtros `date`, `start_date`, `end_date`, `province`, `limit` |
 | `GET /api/v1/fire/provinces` | Provincias con focos (solo el ámbito vigilado), para el selector |
+| `GET /api/v1/fire/news` | Episodios activos en `date` (por defecto, el último día con focos) con sus noticias: titular, medio, fecha y enlace. `match_level` es `municipality` o `province` (contexto) |
 | `GET /api/v1/fire/forecast` | Pronóstico ML provincial a 24 h; por defecto, la última `target_date` y el modelo más reciente. Filtros opcionales `date`, `model` |
-| `POST /api/v1/fire/ingest` | Lanza una ingesta manual (`?bbox=&date=`). Acepta sesión o la cabecera `X-API-Key`, para automatización. No está expuesto en el dashboard |
 | `GET /api/v1/meta` | Versión, configuración del mapa base, modo público y si hay sesión |
 | `GET /api/v1/status` | Estado de los datos: último día con focos, horas desde la última escritura, pendientes de geocodificar y pronóstico vigente. `status` pasa a `degraded` (con la lista de `issues`) si la ingesta lleva más de 6 h parada o el pronóstico ha caducado |
 | `GET /dashboard` | Interfaz web (mapa de focos FIRMS) |
@@ -304,7 +319,13 @@ python -m pytest
 python -m ruff check src
 ```
 
-Son 286 tests que no necesitan red ni contenedores: usan `httpx.MockTransport` y fakes en memoria para Kafka y la base de datos. GitHub Actions (`.github/workflows/ci.yml`) ejecuta ruff, pytest y la construcción de las cuatro imágenes en cada push y pull request.
+La suite unitaria no necesita red ni contenedores: usa `httpx.MockTransport` y fakes en memoria para Kafka y la base de datos. Las migraciones y el SQL espacial se prueban contra un PostGIS real:
+
+```bash
+FIREWATCH_TEST_DSN=postgresql://firewatch:CLAVE@localhost:5432/postgres python -m pytest -m integration
+```
+
+Cada prueba crea y borra su propia base. GitHub Actions (`.github/workflows/ci.yml`) ejecuta ruff, pytest, las pruebas de integración con un servicio `postgis/postgis` y la construcción de las cuatro imágenes en cada push y pull request.
 
 ## Despliegue en producción
 
@@ -347,4 +368,4 @@ docker compose exec -T postgres pg_restore -U firewatch -d firewatch --clean --i
 
 ## Atribución de datos
 
-FireWatch usa datos de NASA FIRMS (LANCE/EOSDIS), Copernicus EFFIS, Open-Meteo (CC BY 4.0), OpenStreetMap vía Nominatim (ODbL), los códigos de provincia del INE y los límites provinciales de click_that_hood (MIT). La página `/sources` detalla cada fuente, su licencia y cómo se usa. No es un sistema oficial de alerta: ante una emergencia, llama al 112.
+FireWatch usa datos de NASA FIRMS (LANCE/EOSDIS), Copernicus EFFIS, Open-Meteo (CC BY 4.0), OpenStreetMap vía Nominatim (ODbL), los códigos de provincia del INE y los límites provinciales de click_that_hood (MIT). De Google News solo guarda titular, medio, fecha y enlace; los artículos son de cada medio. La página `/sources` detalla cada fuente, su licencia y cómo se usa. No es un sistema oficial de alerta: ante una emergencia, llama al 112.

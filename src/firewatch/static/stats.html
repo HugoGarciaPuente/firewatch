@@ -13,7 +13,7 @@
   <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
   <link rel="preload" href="/public/fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/public/fonts/barlow-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/static/style.css?v=25">
+  <link rel="stylesheet" href="/static/style.css?v=27">
 </head>
 <body>
   <a class="skip-link" href="#main">Saltar al contenido</a>
@@ -132,7 +132,7 @@
                 <th scope="col">Provincia</th>
                 <th scope="col" class="num">Focos</th>
                 <th scope="col" class="num">Alto o extremo</th>
-                <th scope="col" class="num">Score máx.</th>
+                <th scope="col" class="num">Prob. máx.</th>
               </tr>
             </thead>
             <tbody id="municipalities-body">
@@ -146,11 +146,11 @@
     <p class="note">
       La provincia sale de la geocodificación inversa de cada punto con Nominatim
       (OpenStreetMap). Los focos sin localidad resuelta cuentan en el total pero no en las
-      clasificaciones. «Alto o extremo» suma los focos con score de 0,50 o más.
+      clasificaciones. «Alto o extremo» suma los focos con una probabilidad estimada de incendio confirmado del 50&nbsp;% o más.
     </p>
   </main>
 
-  <script src="/static/common.js?v=4"></script>
+  <script src="/static/common.js?v=5"></script>
   <script src="/static/stats.js?v=7"></script>
 </body>
 </html>

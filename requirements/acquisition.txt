@@ -5,3 +5,8 @@
 # psycopg2-binary (11 MB of bundled libpq) is absent from this image on purpose.
 
 -r base.txt
+
+# NASA FIRMS / Open-Meteo / Nominatim HTTP client and the Kafka driver. The api
+# tier imports neither since 1.2 removed POST /fire/ingest.
+httpx==0.28.1
+kafka-python==3.0.11

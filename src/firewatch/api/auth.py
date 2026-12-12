@@ -261,22 +261,6 @@ async def require_page_reader(firewatch_session: Optional[str] = Cookie(default=
     return await require_page_session(firewatch_session)
 
 
-async def require_session_or_api_key(
-    request: Request,
-    firewatch_session: Optional[str] = Cookie(default=None),
-    x_api_key: Optional[str] = Header(default=None),
-) -> str:
-    """
-    Acepta una sesión de navegador o la cabecera ``X-API-Key``.
-
-    Solo para endpoints de automatización (``POST /api/v1/fire/ingest``): un cron
-    o un script no tiene por qué simular un login para disparar una ingesta.
-    """
-    if verify_session(firewatch_session):
-        return "session"
-    return await require_api_key(request, x_api_key)
-
-
 def set_session_cookie(response, token: str) -> None:
     """
     Adjunta la cookie de sesión a la respuesta.

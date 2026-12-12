@@ -12,9 +12,9 @@ The Dockerfile installs exactly one tier file per target:
 `base.txt` is shared by all four. `requirements.txt` is the union used by
 `pip install -e .` on the host; the image build never reads it.
 
-The split is not a security boundary. All four tiers need `httpx` and
-`kafka-python`, and the processing tier reaches the weather client through the
-risk scorer. What it buys is narrower: acquisition cannot import `psycopg2`, so
+The split is not a security boundary. Since 1.2 the API has no write route and
+imports neither `httpx` nor `kafka-python`; the other three tiers still need
+both. What it buys is narrower: acquisition cannot import `psycopg2`, so
 a failed refetch cannot write to the database, and acquisition/processing do not
 carry the web stack. `src/firewatch/tests/test_tiers.py` walks the real import
 graph and fails if a tier's requirements are missing a package.

@@ -1,85 +1,126 @@
-"""Tests for the Phase 2 risk-scoring scaffold."""
+"""Score de los focos: el modelo empaquetado y su evaluación sin scikit-learn."""
 
-from firewatch.services.risk import score_event
+import json
+import math
 
+import pytest
 
-def test_none_brightness_is_low_risk():
-    result = score_event({"acq_date": "2024-08-15", "latitude": 1.0, "longitude": 2.0})
-
-    assert result["risk_level"] == "low"
-    assert result["score"] == 0.0
-    assert "brightness" in result["factors"]
-
-
-def test_moderate_brightness_scores_proportionally():
-    # 350 -> (350-300)/100 = 0.5 -> "high" boundary (>= 0.5)
-    result = score_event({"brightness": 350.0})
-
-    assert result["score"] == 0.5
-    assert result["risk_level"] == "high"
+from firewatch.services.risk import (
+    MODEL_PATH,
+    DetectionFeatures,
+    DetectionModel,
+    assess,
+    calculate_fuel_moisture,
+    level_for,
+    load_model,
+    weather_factors,
+)
 
 
-def test_very_high_brightness_is_extreme():
-    result = score_event({"brightness": 400.0})
-
-    assert result["score"] == 1.0
-    assert result["risk_level"] == "extreme"
+@pytest.fixture(scope="module")
+def model():
+    return load_model()
 
 
-def test_low_brightness_is_low_risk():
-    result = score_event({"brightness": 320.5})
-
-    assert result["score"] == 0.205
-    assert result["risk_level"] == "low"
-
-
-def test_score_is_clamped_out_of_range_values():
-    assert score_event({"brightness": 1000.0})["score"] == 1.0
-    assert score_event({"brightness": 10.0})["score"] == 0.0
+def test_shipped_model_matches_the_features_the_processor_builds():
+    """detection_model.json y DetectionFeatures.vector deben hablar de las mismas variables."""
+    data = json.loads(MODEL_PATH.read_text(encoding="utf-8"))
+    expected = set(DetectionFeatures().vector(data["impute"]))
+    assert set(data["coefficients"]) == expected
+    assert set(data["means"]) == expected
+    assert set(data["scales"]) == expected
 
 
-def test_return_shape_is_stable_for_phase_2():
-    """Callers (Phase 2 integration) rely on this contract."""
-    result = score_event({"brightness": 330.0})
-
-    assert set(result.keys()) == {"risk_level", "score", "factors"}
-    assert result["risk_level"] in ("low", "moderate", "high", "extreme")
-    assert isinstance(result["score"], float)
+def test_a_model_for_other_features_is_rejected():
+    data = json.loads(MODEL_PATH.read_text(encoding="utf-8"))
+    data["coefficients"]["brightness"] = 1.0
+    with pytest.raises(ValueError, match="features"):
+        DetectionModel.from_dict(data)
 
 
-def test_calculate_fuel_moisture_variations():
-    from firewatch.services.risk import calculate_fuel_moisture
+def test_probability_is_the_standardised_logistic():
+    model = DetectionModel(
+        version="t",
+        intercept=-1.0,
+        coefficients={"log_frp": 2.0, "log_cluster": 0.0, "log_persistent": 0.0, "night": 0.0},
+        means={"log_frp": 1.0, "log_cluster": 0.0, "log_persistent": 0.0, "night": 0.0},
+        scales={"log_frp": 0.5, "log_cluster": 1.0, "log_persistent": 1.0, "night": 1.0},
+        impute={"frp": 1.0, "cluster_size": 1.0, "persistent_days": 0.0, "night": 0.0},
+    )
+    frp = math.e**2 - 1  # log1p(frp) = 2
+    z = -1.0 + 2.0 * (2.0 - 1.0) / 0.5
+    expected = 1 / (1 + math.exp(-z))
+    assert model.probability(DetectionFeatures(frp=frp, cluster_size=1)) == pytest.approx(expected)
 
-    # Low humidity, high temp -> very dry fuel (< 10%)
+
+def test_extreme_inputs_do_not_overflow(model):
+    huge = DetectionFeatures(frp=1e12, cluster_size=10**9, persistent_days=0, night=True)
+    tiny = DetectionFeatures(frp=0, cluster_size=1, persistent_days=10**6, night=False)
+    assert 0.0 <= model.probability(tiny) < model.probability(huge) <= 1.0
+
+
+def test_a_large_cluster_is_riskier_than_an_isolated_pixel(model):
+    isolated = DetectionFeatures(frp=5, cluster_size=1, persistent_days=0, night=False)
+    front = DetectionFeatures(frp=5, cluster_size=40, persistent_days=0, night=False)
+    assert model.probability(front) > model.probability(isolated) + 0.2
+
+
+def test_a_site_that_burns_every_week_is_flagged_as_persistent_not_as_fire(model):
+    """Una industria o una antorcha dan focos casi a diario y nunca son incendio."""
+    new_fire = DetectionFeatures(frp=10, cluster_size=3, persistent_days=0, night=False)
+    chimney = DetectionFeatures(frp=10, cluster_size=3, persistent_days=40, night=False)
+    assert model.probability(chimney) < 0.25 <= model.probability(new_fire)
+
+
+def test_persistence_saturates_at_the_cap(model):
+    a = DetectionFeatures(frp=10, cluster_size=3, persistent_days=20)
+    b = DetectionFeatures(frp=10, cluster_size=3, persistent_days=59)
+    assert model.probability(a) == model.probability(b)
+
+
+def test_missing_values_use_the_training_imputation(model):
+    explicit = DetectionFeatures(
+        frp=model.impute["frp"],
+        cluster_size=4,
+        persistent_days=0,
+        night=None,
+    )
+    assert model.probability(explicit) == model.probability(
+        DetectionFeatures(frp=None, cluster_size=4, persistent_days=0, night=None)
+    )
+    # night=None no es "de día": usa la proporción nocturna del entrenamiento.
+    day = model.probability(DetectionFeatures(frp=5, cluster_size=4, night=False))
+    night = model.probability(DetectionFeatures(frp=5, cluster_size=4, night=True))
+    unknown = model.probability(DetectionFeatures(frp=5, cluster_size=4, night=None))
+    assert min(day, night) < unknown < max(day, night)
+
+
+def test_assess_reports_level_score_and_model_version(model):
+    result = assess(DetectionFeatures(frp=50, cluster_size=30, persistent_days=0), model)
+    assert result["score_version"] == model.version
+    assert result["risk_level"] == level_for(result["score"])
+    assert result["score"] == round(result["score"], 4)
+
+
+@pytest.mark.parametrize(
+    ("probability", "level"),
+    [(0.0, "low"), (0.2499, "low"), (0.25, "moderate"), (0.5, "high"), (0.75, "extreme"), (1.0, "extreme")],
+)
+def test_level_thresholds(probability, level):
+    assert level_for(probability) == level
+
+
+def test_fuel_moisture_is_lower_when_hot_and_dry():
     dry = calculate_fuel_moisture(temperature_c=38.0, relative_humidity=15.0)
-    assert dry < 10.0
-
-    # High humidity, cooler temp -> moist fuel (> 15%)
     moist = calculate_fuel_moisture(temperature_c=18.0, relative_humidity=75.0)
-    assert moist > 15.0
+    assert dry < 10.0 < 15.0 < moist
 
 
-def test_calculate_spread_index_increases_with_wind():
-    from firewatch.services.risk import calculate_spread_index
-
-    calm = calculate_spread_index(wind_speed_kmh=5.0, fuel_moisture=10.0)
-    windy = calculate_spread_index(wind_speed_kmh=45.0, fuel_moisture=10.0)
-
-    assert windy > calm
-
-
-def test_multi_factor_risk_scoring_with_weather():
-    weather = {
-        "temperature_c": 40.0,
-        "relative_humidity": 12.0,
-        "wind_speed_kmh": 35.0,
-    }
-    event = {"brightness": 380.0}
-
-    result = score_event(event, weather=weather)
-
-    assert result["risk_level"] in ("high", "extreme")
-    assert "fuel_moisture_pct" in result["factors"]
-    assert "spread_index" in result["factors"]
-    assert "wind_speed_kmh" in result["factors"]
-    assert result["factors"]["fuel_moisture_pct"] < 10.0
+def test_weather_factors_are_context_and_tolerate_missing_weather():
+    assert weather_factors(None) is None
+    assert weather_factors({"temperature_c": 30.0}) is None
+    factors = weather_factors(
+        {"temperature_c": 35.0, "relative_humidity": 20.0, "wind_speed_kmh": 25.0}
+    )
+    assert factors["wind_speed_kmh"] == 25.0
+    assert factors["fuel_moisture_pct"] == pytest.approx(calculate_fuel_moisture(35.0, 20.0))

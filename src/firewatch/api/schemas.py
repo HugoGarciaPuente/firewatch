@@ -37,7 +37,6 @@ class FireEvent(BaseModel):
     brightness: float | None = None
     scan: float | None = None
     track: float | None = None
-    acquisition_date: date | None = None
     acq_time: str | None = Field(None, description="Hora del sobrevuelo, HH:MM UTC")
     frp: float | None = Field(None, description="Potencia radiativa del fuego (MW)")
     confidence: str | None = Field(None, description="Confianza de FIRMS: low, nominal o high")
@@ -45,7 +44,20 @@ class FireEvent(BaseModel):
     satellite: str | None = Field(None, description="Satélite que detectó el foco")
     updated_at: datetime | None = None
     risk_level: str | None = Field(None, description="low, moderate, high o extreme")
-    risk_score: float | None = Field(None, ge=0, le=1)
+    risk_score: float | None = Field(
+        None,
+        ge=0,
+        le=1,
+        description="Probabilidad estimada de que el foco forme parte de un incendio "
+        "forestal confirmado de 10 ha o más (modelo ajustado con EFFIS)",
+    )
+    province_code: str | None = Field(None, description="Código INE de la provincia")
+    cluster_size: int | None = Field(
+        None, description="Focos del mismo día a menos de 2 km, incluido este"
+    )
+    persistent_days: int | None = Field(
+        None, description="Días de los 60 anteriores con focos a menos de 500 m"
+    )
     risk_factors: dict[str, Any] | None = Field(
         None, description="Meteorología y humedad del combustible usadas en el score"
     )
@@ -160,14 +172,6 @@ class IngestRegion(BaseModel):
     bbox: str
 
 
-class IngestAccepted(BaseModel):
-    status: Literal["accepted"]
-    job_id: str
-    regions: list[IngestRegion]
-    date: str
-    note: str
-
-
 class MapTiles(BaseModel):
     url: str
     labels_url: str | None = Field(None, description="Capa opcional de topónimos")
@@ -203,3 +207,27 @@ class ServiceStatus(BaseModel):
     forecast_target_date: date | None = None
     forecast_generated_at: datetime | None = None
     issues: list[str] = Field(default_factory=list)
+
+
+class NewsArticle(BaseModel):
+    """Una noticia publicada que nombra el sitio de un episodio de focos."""
+
+    title: str
+    url: str = Field(..., description="Enlace a la noticia (Google News redirige al medio)")
+    source_name: str | None = None
+    published_at: datetime
+
+
+class EpisodeNews(BaseModel):
+    """Noticias de un episodio: focos de un municipio en días consecutivos.
+
+    ``match_level`` = ``municipality`` si la noticia nombra el municipio y
+    ``province`` si solo nombra la provincia (contexto, no confirmación).
+    """
+
+    province_code: str
+    municipality: str
+    first_date: date
+    last_date: date
+    match_level: Literal["municipality", "province"]
+    articles: list[NewsArticle]

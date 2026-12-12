@@ -18,11 +18,13 @@ class FakeProducer:
 
     def __init__(self):
         self.sent: list[tuple[str, dict]] = []
+        self.keys: list[str | None] = []
         self.flushed = False
         self.closed = False
 
-    def send(self, topic, value):
+    def send(self, topic, value, key=None):
         self.sent.append((topic, value))
+        self.keys.append(key)
         offset = len(self.sent) - 1
         return FakeFuture(SimpleNamespace(topic=topic, partition=0, offset=offset))
 
@@ -41,6 +43,16 @@ def test_publish_ingest_sends_single_record(firms_sample):
     topic, record = producer.sent[0]
     assert topic == "test-topic"
     assert record == firms_sample[0]
+
+
+def test_each_record_is_keyed_by_its_natural_key(firms_sample):
+    """Reissues of one detection must land on one partition, in order."""
+    producer = FakeProducer()
+    run_ingestion([firms_sample[0], firms_sample[0], {"acq_date": "2026-08-14"}], producer)
+
+    first = firms_sample[0]
+    expected = f"{first['acq_date']}|{first['latitude']}|{first['longitude']}"
+    assert producer.keys == [expected, expected, None]
 
 
 def test_run_ingestion_publishes_all_records(firms_sample):

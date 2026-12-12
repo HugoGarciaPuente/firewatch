@@ -124,6 +124,10 @@ class Settings:
     )
     # Segundos mínimos entre peticiones. 1.1 da margen sobre el límite de 1/s.
     GEOCODE_MIN_INTERVAL: float = float(os.getenv("GEOCODE_MIN_INTERVAL", "1.1"))
+
+    # Contraste con prensa (runner news / servicio "news"): cada hora repasa los
+    # episodios de la última semana; la prensa publica horas o días después.
+    NEWS_INTERVAL_MINUTES: int = int(os.getenv("NEWS_INTERVAL_MINUTES", "60"))
     # La geocodificación es un extra: si Nominatim está caído, el foco se guarda
     # sin localidad y `runner geocode-backfill` rellena los huecos después.
     ENABLE_GEOCODING: bool = os.getenv("ENABLE_GEOCODING", "true").lower() in (

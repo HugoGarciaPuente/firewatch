@@ -1,10 +1,15 @@
 """Consumidor / procesador de Kafka para datos de FIRMS.
 
-Consume registros crudos de FIRMS desde el topic de ingesta, los normaliza,
-los enriquece con modelado de riesgo (humedad de combustible, meteorología, factor de propagación),
-y los persiste en PostgreSQL/PostGIS usando un upsert idempotente en la clave
-natural ``(acq_date, latitude, longitude)`` — reprocesar el mismo mensaje
-nunca duplica filas.
+Consume registros crudos de FIRMS desde el topic de ingesta, los normaliza, los
+enriquece (meteorología del paso, localidad) y los persiste en PostGIS con un
+upsert idempotente en la clave natural ``(acq_date, latitude, longitude)``:
+reprocesar el mismo mensaje nunca duplica filas.
+
+El riesgo de un foco depende de sus vecinos (cuántos focos hay alrededor ese día
+y cuántos días ha habido focos en el mismo sitio), así que no se puede fijar al
+insertar: cada fila entra con un score provisional y, al terminar cada lote,
+``refresh_detection_context`` recalcula el contexto y el score de los días
+tocados. El esquema lo gestiona ``firewatch.db.migrations``.
 """
 
 from __future__ import annotations
@@ -18,9 +23,10 @@ from typing import Dict, Optional
 from kafka import KafkaConsumer
 from kafka.structs import OffsetAndMetadata, TopicPartition
 
+from firewatch.heartbeat import beat
 from firewatch.config import country_in_scope, settings, tracked_country_codes
-from firewatch.services.provinces import PROVINCES, first_known_province
-from firewatch.services.risk import score_event
+from firewatch.db import migrate
+from firewatch.services.risk import DetectionFeatures, assess, load_model, weather_factors
 
 logger = logging.getLogger(__name__)
 
@@ -57,69 +63,6 @@ def create_consumer(
     )
 
 
-def _ensure_table(conn) -> None:
-    """Crea la extensión PostGIS, la tabla fire_events y las columnas de riesgo si no existen."""
-    with conn.cursor() as cur:
-        cur.execute("CREATE EXTENSION IF NOT EXISTS postgis;")
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS fire_events (
-                id SERIAL PRIMARY KEY,
-                acq_date DATE NOT NULL,
-                latitude DOUBLE PRECISION NOT NULL,
-                longitude DOUBLE PRECISION NOT NULL,
-                brightness DOUBLE PRECISION,
-                scan DOUBLE PRECISION,
-                track DOUBLE PRECISION,
-                acquisition_date DATE,
-                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                geom geometry(Point, 4326),
-                risk_level VARCHAR(20) DEFAULT 'low',
-                risk_score DOUBLE PRECISION DEFAULT 0.0,
-                risk_factors JSONB DEFAULT '{}'::jsonb,
-                locality JSONB,
-                CONSTRAINT fire_events_natural_key UNIQUE (acq_date, latitude, longitude)
-            );
-            """
-        )
-        cur.execute(
-            """
-            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS risk_level VARCHAR(20) DEFAULT 'low';
-            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS risk_score DOUBLE PRECISION DEFAULT 0.0;
-            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS risk_factors JSONB DEFAULT '{}'::jsonb;
-            -- Toponimia geocodificada. JSONB en vez de columnas porque el vocabulario
-            -- de Nominatim varía por país (un municipio español es `city` o `town`),
-            -- y porque NULL aquí es significativo: indica que está pendiente de `geocode-backfill`.
-            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS locality JSONB;
-            -- Detalle de la detección que FIRMS ya enviaba y no se guardaba: hora
-            -- del sobrevuelo (HHMM UTC), potencia radiativa, confianza, día/noche y
-            -- satélite. Son NULL en filas antiguas hasta `runner enrich-detections`.
-            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS acq_time SMALLINT;
-            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS frp DOUBLE PRECISION;
-            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS confidence VARCHAR(10);
-            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS daynight CHAR(1);
-            ALTER TABLE fire_events ADD COLUMN IF NOT EXISTS satellite VARCHAR(16);
-            -- FIRMS reporta ángulos scan/track fraccionarios; INTEGER los truncaba a 0.
-            ALTER TABLE fire_events
-                ALTER COLUMN scan TYPE DOUBLE PRECISION USING scan::DOUBLE PRECISION;
-            ALTER TABLE fire_events
-                ALTER COLUMN track TYPE DOUBLE PRECISION USING track::DOUBLE PRECISION;
-            """
-        )
-        cur.execute(
-            """
-            CREATE INDEX IF NOT EXISTS fire_events_geom_idx
-                ON fire_events USING GIST (geom);
-            CREATE INDEX IF NOT EXISTS fire_events_risk_level_idx
-                ON fire_events (risk_level);
-            -- Filtro y agrupación de /stats por provincia.
-            CREATE INDEX IF NOT EXISTS fire_events_province_idx
-                ON fire_events ((locality->>'province'));
-            """
-        )
-    conn.commit()
-
-
 def _connect_db():
     """Open a PostgreSQL connection without importing psycopg2 at module level."""
     import psycopg2
@@ -146,7 +89,7 @@ def _reconnect_database(conn):
         time.sleep(delay)
         try:
             new_conn = _connect_db()
-            _ensure_table(new_conn)
+            migrate(new_conn)
             logger.warning("Reconnected to PostgreSQL; resuming processing")
             return new_conn
         except Exception as exc:
@@ -282,7 +225,7 @@ def record_to_row(record: Dict) -> tuple:
 
     scan = _optional_float("scan")
     track = _optional_float("track")
-    return (acq_date, latitude, longitude, brightness, scan, track, acq_date)
+    return (acq_date, latitude, longitude, brightness, scan, track)
 
 
 # FIRMS escribe la confianza de VIIRS como n/l/h y la de MODIS como 0-100.
@@ -384,17 +327,21 @@ def upsert_record(
     location: Optional[Dict] = None,
 ) -> Dict:
     """
-    Inserta de forma idempotente un registro de FIRMS en fire_events con evaluación de riesgo.
+    Inserta de forma idempotente un registro de FIRMS en ``fire_events``.
 
-    Usa INSERT ... ON CONFLICT sobre la clave natural y recalcula el punto PostGIS a partir de lat/lon.
+    ``location`` es la toponimia geocodificada. Nunca se sobrescribe con NULL: FIRMS
+    reemite días recientes, por lo que una ingesta posterior del mismo punto puede
+    llegar mientras la geocodificación está desactivada o Nominatim caído.
 
-    ``location`` es la toponimia geocodificada. Nunca se sobrescribe con NULL: FIRMS reemite
-    días recientes, por lo que una ingesta posterior del mismo punto puede llegar mientras
-    la geocodificación está desactivada o Nominatim caído.
+    La provincia se resuelve en la base de datos (``firewatch_province_for``): el
+    código INE de Nominatim si lo hay, si no el polígono que contiene el punto.
+    ``geom`` es una columna generada a partir de latitud y longitud.
 
-    Lanza ``OutOfScope`` si la localidad resuelta pertenece a un país fuera del ámbito
-    (``FIREWATCH_COUNTRY_CODES``): el punto nunca debe llegar a la tabla, porque las cajas
-    rectangulares también capturan Portugal y el sur de Francia.
+    El score se guarda provisional (foco aislado, sin persistencia); el lote lo
+    recalcula con ``refresh_detection_context``.
+
+    Lanza ``OutOfScope`` si la localidad resuelta pertenece a un país fuera del
+    ámbito (``FIREWATCH_COUNTRY_CODES``).
     """
     row = record_to_row(record)
     if not country_in_scope(location):
@@ -403,52 +350,176 @@ def upsert_record(
             f"{location.get('country') or location.get('country_code')}, "
             f"outside {sorted(tracked_country_codes())}"
         )
-    risk = score_event(record, weather=weather)
-    risk_level = risk["risk_level"]
-    risk_score = risk["score"]
-    risk_factors_json = json.dumps(risk["factors"])
+    details = detection_details(record)
+    factors = weather_factors(weather) or {}
+    risk = assess(
+        DetectionFeatures(
+            frp=details[1],
+            cluster_size=1,
+            persistent_days=0,
+            night=details[3] == "N" if details[3] else None,
+        )
+    )
     locality_json = json.dumps(location, ensure_ascii=False) if location else None
+    province_hint = (location or {}).get("province_code")
 
     with conn.cursor() as cur:
         cur.execute(
             """
             INSERT INTO fire_events
                 (acq_date, latitude, longitude, brightness, scan, track,
-                 acquisition_date, acq_time, frp, confidence, daynight, satellite,
-                 risk_level, risk_score, risk_factors, geom, locality)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    ST_SetSRID(ST_MakePoint(%s, %s), 4326), %s::jsonb)
+                 acq_time, frp, confidence, daynight, satellite,
+                 risk_level, risk_score, risk_factors, score_version,
+                 locality, province_code)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s,
+                    %s::jsonb, firewatch_province_for(%s, %s, %s))
             ON CONFLICT (acq_date, latitude, longitude) DO UPDATE SET
-                brightness       = EXCLUDED.brightness,
-                scan             = EXCLUDED.scan,
-                track            = EXCLUDED.track,
-                acquisition_date = EXCLUDED.acquisition_date,
-                acq_time         = COALESCE(EXCLUDED.acq_time, fire_events.acq_time),
-                frp              = COALESCE(EXCLUDED.frp, fire_events.frp),
-                confidence       = COALESCE(EXCLUDED.confidence, fire_events.confidence),
-                daynight         = COALESCE(EXCLUDED.daynight, fire_events.daynight),
-                satellite        = COALESCE(EXCLUDED.satellite, fire_events.satellite),
-                risk_level       = EXCLUDED.risk_level,
-                risk_score       = EXCLUDED.risk_score,
-                risk_factors     = EXCLUDED.risk_factors,
-                geom             = EXCLUDED.geom,
-                locality         = COALESCE(EXCLUDED.locality, fire_events.locality),
-                updated_at       = CURRENT_TIMESTAMP
+                brightness    = EXCLUDED.brightness,
+                scan          = EXCLUDED.scan,
+                track         = EXCLUDED.track,
+                acq_time      = COALESCE(EXCLUDED.acq_time, fire_events.acq_time),
+                frp           = COALESCE(EXCLUDED.frp, fire_events.frp),
+                confidence    = COALESCE(EXCLUDED.confidence, fire_events.confidence),
+                daynight      = COALESCE(EXCLUDED.daynight, fire_events.daynight),
+                satellite     = COALESCE(EXCLUDED.satellite, fire_events.satellite),
+                risk_factors  = CASE WHEN EXCLUDED.risk_factors = '{}'::jsonb
+                                     THEN fire_events.risk_factors
+                                     ELSE EXCLUDED.risk_factors END,
+                locality      = COALESCE(EXCLUDED.locality, fire_events.locality),
+                -- La pista de Nominatim es la localidad que queda guardada, no
+                -- la de esta reemisión: con Nominatim caído no debe ganar el polígono.
+                province_code = COALESCE(
+                    firewatch_province_for(
+                        EXCLUDED.latitude, EXCLUDED.longitude,
+                        COALESCE(EXCLUDED.locality, fire_events.locality)->>'province_code'),
+                    fire_events.province_code),
+                updated_at    = now()
             """,
             (
                 *row,
-                *detection_details(record),
-                risk_level,
-                risk_score,
-                risk_factors_json,
-                row[2],
-                row[1],
+                *details,
+                risk["risk_level"],
+                risk["score"],
+                json.dumps(factors),
+                risk["score_version"],
                 locality_json,
+                row[1],
+                row[2],
+                province_hint,
             ),
         )
     conn.commit()
-    logger.info("Upserted FIRMS record (%s, %s) risk=%s (%.2f)", row[1], row[2], risk_level, risk_score)
+    logger.info("Upserted FIRMS record (%s, %s)", row[1], row[2])
     return risk
+
+
+def spatial_province(conn, latitude: float, longitude: float) -> Optional[str]:
+    """Provincia INE por geometría (sin red), o None si el punto no está en España."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT firewatch_province_for(%s, %s, NULL)", (latitude, longitude))
+        found = cur.fetchone()
+    return found[0] if found else None
+
+
+def spain_only() -> bool:
+    """True si el ámbito es solo España: entonces la geometría basta para descartar."""
+    return tracked_country_codes() == {"es"}
+
+
+# Ventana de persistencia y radios del contexto. Deben coincidir con los que usa
+# ``firewatch.ml.detection`` para ajustar el modelo.
+CLUSTER_RADIUS_M = 2000
+PERSISTENCE_RADIUS_M = 500
+PERSISTENCE_WINDOW_DAYS = 60
+
+
+def refresh_detection_context(conn, dates) -> int:
+    """
+    Recalcula ``cluster_size``, ``persistent_days`` y el score de los días dados.
+
+    El tamaño del grupo de un día crece con cada paso del satélite, y la
+    persistencia de un día depende de los 60 anteriores, así que un día nuevo
+    también cambia la de los 60 siguientes. Todo se hace en SQL por conjuntos
+    (índice GiST sobre ``geom``) y el score en Python con los coeficientes del
+    modelo. Devuelve las filas cuyo score cambió.
+    """
+    dates = sorted({str(d) for d in dates if d})
+    if not dates:
+        return 0
+    first, last = dates[0], dates[-1]
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            UPDATE fire_events e SET cluster_size = c.n
+            FROM (
+                SELECT a.id, COUNT(*) AS n
+                FROM fire_events a
+                JOIN fire_events b
+                  ON b.acq_date = a.acq_date
+                 AND ST_DWithin(a.geom::geography, b.geom::geography, {CLUSTER_RADIUS_M})
+                WHERE a.acq_date = ANY(%s::date[])
+                GROUP BY a.id
+            ) c
+            WHERE e.id = c.id AND e.cluster_size IS DISTINCT FROM c.n
+            """,
+            (dates,),
+        )
+        cur.execute(
+            f"""
+            UPDATE fire_events e SET persistent_days = p.n
+            FROM (
+                SELECT a.id, COUNT(DISTINCT b.acq_date) AS n
+                FROM fire_events a
+                LEFT JOIN fire_events b
+                  ON b.acq_date BETWEEN a.acq_date - {PERSISTENCE_WINDOW_DAYS} AND a.acq_date - 1
+                 AND ST_DWithin(a.geom::geography, b.geom::geography, {PERSISTENCE_RADIUS_M})
+                WHERE a.acq_date BETWEEN %s::date AND %s::date + {PERSISTENCE_WINDOW_DAYS}
+                GROUP BY a.id
+            ) p
+            WHERE e.id = p.id AND e.persistent_days IS DISTINCT FROM p.n
+            """,
+            (first, last),
+        )
+        cur.execute(
+            f"""
+            SELECT id, frp, cluster_size, persistent_days,
+                   daynight, risk_score, score_version
+            FROM fire_events
+            WHERE acq_date BETWEEN %s::date AND %s::date + {PERSISTENCE_WINDOW_DAYS}
+            """,
+            (first, last),
+        )
+        rows = cur.fetchall()
+        model = load_model()
+        changes = []
+        for row_id, frp, cluster, persistent, daynight, old_score, old_version in rows:
+            risk = assess(
+                DetectionFeatures(
+                    frp=frp,
+                    cluster_size=cluster,
+                    persistent_days=persistent,
+                    night=daynight == "N" if daynight else None,
+                ),
+                model,
+            )
+            if old_score != risk["score"] or old_version != risk["score_version"]:
+                changes.append((row_id, risk["score"], risk["risk_level"], risk["score_version"]))
+        for start in range(0, len(changes), 1000):
+            chunk = changes[start : start + 1000]
+            cur.execute(
+                "UPDATE fire_events e SET risk_score = v.score, risk_level = v.level, "
+                "score_version = v.version "
+                "FROM (SELECT * FROM unnest(%s::int[], %s::float8[], %s::text[], %s::text[])) "
+                "AS v(id, score, level, version) WHERE e.id = v.id",
+                (
+                    [c[0] for c in chunk],
+                    [c[1] for c in chunk],
+                    [c[2] for c in chunk],
+                    [c[3] for c in chunk],
+                ),
+            )
+    conn.commit()
+    return len(changes)
 
 
 def purge_out_of_scope(conn, dry_run: bool = False) -> int:
@@ -458,9 +529,12 @@ def purge_out_of_scope(conn, dry_run: bool = False) -> int:
 
     Existe porque el filtro del procesador solo protege las filas nuevas: el
     histórico se ingestó cuando el ámbito se definía únicamente por bbox, y esas
-    cajas rectangulares incluyen Portugal y el sur de Francia. Es idempotente y
-    deja intactas las filas sin país resuelto (NULL o ``{}``), que todavía pueden
-    geocodificarse.
+    cajas rectangulares incluyen Portugal y el sur de Francia.
+
+    Si el ámbito es solo España también borra las filas sin provincia: están a
+    más de 5 km de cualquier provincia (Portugal, Andorra, mar) aunque Nominatim
+    no llegara a resolverlas. Con otro ámbito, las filas sin país resuelto se
+    dejan, porque todavía pueden geocodificarse. Es idempotente.
     """
     codes = sorted(tracked_country_codes())
     if not codes:
@@ -469,9 +543,11 @@ def purge_out_of_scope(conn, dry_run: bool = False) -> int:
         raise ValueError("FIREWATCH_COUNTRY_CODES is empty; refusing to purge everything")
 
     where = """
-        COALESCE(locality->>'country_code', '') <> ''
-        AND LOWER(locality->>'country_code') <> ALL(%s)
+        (COALESCE(locality->>'country_code', '') <> ''
+         AND LOWER(locality->>'country_code') <> ALL(%s))
     """
+    if spain_only():
+        where += " OR province_code IS NULL"
     with conn.cursor() as cur:
         if dry_run:
             cur.execute(f"SELECT COUNT(*) FROM fire_events WHERE {where}", (codes,))
@@ -520,58 +596,28 @@ def enrich_detections(conn, records) -> int:
     return updated
 
 
-def normalize_stored_provinces(conn, dry_run: bool = False) -> int:
+def _refresh_touched(conn, touched_dates: set, can_reconnect: bool):
+    """Recalcula el contexto de los días del lote. Un fallo no pierde mensajes.
+
+    Los mensajes ya están confirmados y sus filas guardadas; si el recálculo
+    falla, esas filas conservan el score provisional hasta el siguiente lote que
+    toque el mismo día o hasta ``runner rescore``. Por eso se registra y se sigue,
+    salvo que la base de datos haya caído, que reconecta como el upsert.
     """
-    Reescribe ``locality.province`` de los focos españoles con el nombre INE.
-
-    Las filas geocodificadas antes de resolver la provincia contra el catálogo
-    guardan el texto crudo de Nominatim: ``Alacant / Alicante``, ``Comunidad de
-    Madrid`` o, en Navarra, la merindad (``Iruñerria``). Las estadísticas
-    agrupan por ese texto, así que una provincia aparecía repartida en varias.
-
-    Trabaja por pares distintos ``(province, community)`` y no fila a fila: hay
-    unas decenas de pares frente a miles de focos. Es idempotente; las filas que
-    el catálogo no reconoce se dejan como están. Devuelve las filas cambiadas
-    (o las que cambiarían, con ``dry_run``).
-    """
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT locality->>'province', locality->>'community',
-                   COALESCE(locality->>'province_code', ''), COUNT(*)
-            FROM fire_events
-            WHERE LOWER(locality->>'country_code') = 'es'
-            GROUP BY 1, 2, 3
-            """
-        )
-        pairs = cur.fetchall()
-
-        changed = 0
-        for province, community, stored_code, count in pairs:
-            code = first_known_province(province, community)
-            if not code:
-                continue
-            name = PROVINCES[code].name
-            if province == name and stored_code == code:
-                continue
-            changed += int(count)
-            if dry_run:
-                continue
-            cur.execute(
-                """
-                UPDATE fire_events
-                SET locality = locality || jsonb_build_object(
-                    'province', %s::text, 'province_code', %s::text)
-                WHERE LOWER(locality->>'country_code') = 'es'
-                  AND locality->>'province' IS NOT DISTINCT FROM %s
-                  AND locality->>'community' IS NOT DISTINCT FROM %s
-                  AND COALESCE(locality->>'province_code', '') = %s
-                """,
-                (name, code, province, community, stored_code),
-            )
-    if not dry_run:
-        conn.commit()
-    return changed
+    if not touched_dates:
+        return conn
+    try:
+        changed = refresh_detection_context(conn, touched_dates)
+        logger.info("Rescored %d detection(s) for %s", changed, sorted(touched_dates))
+        touched_dates.clear()
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            conn.rollback()
+        if can_reconnect and _is_connection_error(exc):
+            conn = _reconnect_database(conn)
+        else:
+            logger.exception("Could not refresh detection context: %s", exc)
+    return conn
 
 
 def consume_and_process(
@@ -599,7 +645,7 @@ def consume_and_process(
     close_conn = conn is None
     if conn is None:
         conn = _connect_db()
-    _ensure_table(conn)
+    migrate(conn)
 
     if consumer is None:
         consumer = create_consumer()
@@ -624,8 +670,10 @@ def consume_and_process(
     skipped = 0
     out_of_scope = 0
     empty_polls = 0
+    touched_dates: set = set()
     try:
         while batch_limit is None or processed < batch_limit:
+            beat()
             batches: Dict = consumer.poll(timeout_ms=1000)
             if not batches:
                 empty_polls += 1
@@ -645,12 +693,32 @@ def consume_and_process(
                     if isinstance(record, (bytes, str)):
                         record = json.loads(record)
 
-                    # Enriquecimiento meteorológico y toponímico opcional
+                    # Ámbito por geometría, antes de gastar Nominatim (1 req/s) y
+                    # Open-Meteo: un punto del Algarve o del sur de Francia se
+                    # descarta aquí. Solo cuando el ámbito es exactamente España.
                     weather = None
                     location = None
                     try:
                         lat = float(record.get("latitude") or record.get("lat") or 0)
                         lon = float(record.get("longitude") or record.get("lon") or 0)
+                    except (TypeError, ValueError):
+                        lat = lon = None
+                    if lat is not None and spain_only():
+                        try:
+                            outside = spatial_province(conn, lat, lon) is None
+                        except Exception as exc:
+                            logger.debug("Spatial scope check failed: %s", exc)
+                            with contextlib.suppress(Exception):
+                                conn.rollback()
+                            outside = False
+                        if outside:
+                            out_of_scope += 1
+                            logger.info("Discarding FIRMS record outside Spain: (%s, %s)", lat, lon)
+                            _commit_message(consumer, message)
+                            continue
+                    try:
+                        if lat is None:
+                            raise ValueError("no coordinates")
                         if weather_client is not None:
                             weather = weather_client.get_weather(
                                 lat,
@@ -703,11 +771,14 @@ def consume_and_process(
 
                     _commit_message(consumer, message)
                     processed += 1
+                    touched_dates.add(record.get("acq_date"))
 
                     if batch_limit is not None and processed >= batch_limit:
                         break
                 if batch_limit is not None and processed >= batch_limit:
                     break
+            conn = _refresh_touched(conn, touched_dates, close_conn)
+        conn = _refresh_touched(conn, touched_dates, close_conn)
     except KeyboardInterrupt:
         logger.info("Consumer interrupted, shutting down")
     finally:

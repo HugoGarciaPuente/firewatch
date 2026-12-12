@@ -309,6 +309,9 @@ class _FakeCursor:
     def fetchall(self):
         return []
 
+    def fetchone(self):
+        return ("16",)
+
 
 class _FakeConn:
     """Minimal psycopg2 stand-in capturing the SQL the writer emits."""
@@ -361,7 +364,7 @@ def test_upsert_never_blanks_an_existing_locality():
         location=None,
     )
     assert "COALESCE(EXCLUDED.locality, fire_events.locality)" in _insert_sql(conn)
-    assert _insert_params(conn)[-1] is None
+    assert _insert_params(conn)[-4] is None
 
 
 def test_upsert_preserves_non_ascii_locality():
@@ -374,7 +377,7 @@ def test_upsert_preserves_non_ascii_locality():
         {"acq_date": "2026-10-13", "latitude": 39.590, "longitude": -2.100},
         location={"locality": "Alarcón", "province": "Cuenca"},
     )
-    assert "Alarcón" in _insert_params(conn)[-1]
+    assert "Alarcón" in _insert_params(conn)[-4]
 
 
 def test_consume_passes_the_location_through():
@@ -411,4 +414,4 @@ def test_consume_passes_the_location_through():
         weather_client=_Weather(),
         geocode_client=_Geo(),
     )
-    assert "Alarcon" in _insert_params(conn)[-1]
+    assert "Alarcon" in _insert_params(conn)[-4]

@@ -4,7 +4,6 @@ from datetime import date, datetime, timezone
 
 from firewatch.services.labels import (
     count_confirmed_fires,
-    ensure_confirmed_fires_table,
     map_province_codes,
     upsert_confirmed_fires,
 )
@@ -61,20 +60,6 @@ def _record(**overrides):
     }
     record.update(overrides)
     return record
-
-
-def test_ensure_table_creates_the_confirmed_fires_schema():
-    conn = FakeConn()
-
-    ensure_confirmed_fires_table(conn)
-
-    statements = [sql for sql, _ in conn.log]
-    assert any("CREATE TABLE IF NOT EXISTS confirmed_fires" in sql for sql in statements)
-    assert any("PRIMARY KEY (source, source_id)" in sql for sql in statements)
-    assert any("confirmed_fires_firedate_idx" in sql for sql in statements)
-    assert any("USING GIST (geom)" in sql for sql in statements)
-    assert any("province_code" in sql for sql in statements)
-    assert conn.commits == 1
 
 
 def test_upsert_is_idempotent_on_source_and_source_id():

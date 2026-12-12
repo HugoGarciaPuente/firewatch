@@ -10,6 +10,11 @@
  * riesgo más alto que contiene. No hay capa de "densidad": FIRMS da centros de
  * píxel, y un mapa de calor sobre puntos aislados sugiere un área afectada que
  * nadie ha medido.
+ *
+ * Las noticias (``/api/v1/fire/news``) se enlazan a los focos por provincia y
+ * municipio. Un foco con noticia local lleva un aro claro; el inspector enlaza
+ * cada noticia en su medio. Una noticia no confirma un incendio, y su ausencia
+ * no lo descarta: se presenta como contraste, no como verificación.
  */
 
 const EVENT_LIMIT = 1000;
@@ -20,6 +25,8 @@ class FireWatchApp {
     this.map = null;
     this.clusterLayer = null;
     this.events = [];
+    this.dayEvents = [];
+    this.news = new Map();
     this.totalEvents = 0;
     this.selectedEvent = null;
     this.selectedDate = null;
@@ -30,6 +37,7 @@ class FireWatchApp {
     this.eventsRequest = 0;
 
     this.riskSelect = document.getElementById('filter-risk');
+    this.newsToggle = document.getElementById('filter-news');
 
     this.readUrlState();
     this.initMap();
@@ -47,6 +55,7 @@ class FireWatchApp {
     if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) this.selectedDate = date;
     const risk = params.get('risk');
     if (risk && FW.RISK[risk]) this.riskSelect.value = risk;
+    this.newsToggle.checked = params.get('news') === '1';
     const focus = (params.get('focus') || '').split(',').map(Number);
     if (focus.length === 2 && focus.every(Number.isFinite)) this.pendingFocus = focus;
   }
@@ -55,6 +64,7 @@ class FireWatchApp {
     const params = new URLSearchParams();
     if (this.selectedDate) params.set('date', this.selectedDate);
     if (this.riskSelect.value) params.set('risk', this.riskSelect.value);
+    if (this.newsToggle.checked) params.set('news', '1');
     if (this.selectedEvent) params.set('focus', this.focusKey(this.selectedEvent));
     const query = params.toString();
     history.replaceState(null, '', query ? `?${query}` : location.pathname);
@@ -111,16 +121,17 @@ class FireWatchApp {
     const children = cluster.getAllChildMarkers();
     const rank = (key) => FW.RISK_ORDER.indexOf(key);
     let worst = 'low';
+    let news = false;
     for (const marker of children) {
       const key = marker.options.riskKey || 'low';
       if (rank(key) < rank(worst)) worst = key;
-      if (worst === 'extreme') break;
+      news = news || Boolean(marker.options.hasNews);
     }
     const count = children.length;
     const size = count < 10 ? 30 : count < 100 ? 36 : 44;
     return L.divIcon({
       html: `<span>${count}</span>`,
-      className: `fw-cluster lvl-${worst}`,
+      className: `fw-cluster lvl-${worst}${news ? ' has-news' : ''}`,
       iconSize: L.point(size, size),
     });
   }
@@ -136,6 +147,12 @@ class FireWatchApp {
       this.closeInspector({ silent: true });
       this.writeUrlState();
       this.loadEvents();
+    });
+
+    this.newsToggle.addEventListener('change', () => {
+      this.closeInspector({ silent: true });
+      this.writeUrlState();
+      this.applyNewsFilter();
     });
 
     document.getElementById('cal-prev-month').addEventListener('click', () => this.shiftMonth(-1));
@@ -257,18 +274,87 @@ class FireWatchApp {
     list.setAttribute('aria-busy', 'true');
 
     try {
-      const { data, headers } = await FW.fetchJson(`/api/v1/fire/events?${params}`);
+      // Las noticias son un añadido: si fallan, el mapa de focos sigue.
+      const [{ data, headers }, episodes] = await Promise.all([
+        FW.fetchJson(`/api/v1/fire/events?${params}`),
+        FW.getJson(`/api/v1/fire/news?date=${this.selectedDate}`).catch((error) => {
+          console.error(error);
+          return [];
+        }),
+      ]);
       if (requestId !== this.eventsRequest) return; // llegó tarde: ya hay otra petición
-      this.events = data;
+      this.indexNews(episodes);
+      this.dayEvents = data;
+      for (const evt of data) evt._news = this.news.get(this.newsKey(evt)) || null;
       this.totalEvents = Number(headers.get('X-Total-Count') || data.length);
-      this.renderEventsList();
-      this.updateClusters();
+      this.applyNewsFilter();
     } catch (error) {
       if (requestId !== this.eventsRequest) return;
       list.innerHTML = `<div class="placeholder error">No se pudieron cargar los focos: ${FW.escapeHtml(error.message)}. Prueba a recargar la página.</div>`;
     } finally {
       if (requestId === this.eventsRequest) list.removeAttribute('aria-busy');
     }
+  }
+
+  // ------------------------------------------------------------------
+  // Noticias
+  // ------------------------------------------------------------------
+
+  newsKey(evt) {
+    const municipality = evt.locality && evt.locality.locality;
+    return evt.province_code && municipality ? `${evt.province_code}|${municipality}` : null;
+  }
+
+  /** Agrupa los episodios del día por provincia y municipio, sin repetir enlaces. */
+  indexNews(episodes) {
+    this.news = new Map();
+    for (const episode of episodes) {
+      const key = `${episode.province_code}|${episode.municipality}`;
+      const entry = this.news.get(key) || { local: [], province: [], seen: new Set() };
+      const bucket = episode.match_level === 'municipality' ? entry.local : entry.province;
+      for (const article of episode.articles) {
+        if (!/^https?:\/\//i.test(article.url) || entry.seen.has(article.url)) continue;
+        entry.seen.add(article.url);
+        bucket.push(article);
+      }
+      this.news.set(key, entry);
+    }
+  }
+
+  hasLocalNews(evt) {
+    return Boolean(evt._news && evt._news.local.length);
+  }
+
+  /** ``events`` es lo que se dibuja: todos los del día o solo los que tienen noticia. */
+  applyNewsFilter() {
+    this.events = this.newsToggle.checked
+      ? this.dayEvents.filter((evt) => this.hasLocalNews(evt))
+      : this.dayEvents;
+    this.renderEventsList();
+    this.updateClusters();
+  }
+
+  articleLink(article, className = '') {
+    const meta = [article.source_name, FW.formatDay(article.published_at.slice(0, 10), 'short')]
+      .filter(Boolean)
+      .join(' · ');
+    return `<a class="${className}" href="${FW.escapeHtml(article.url)}" target="_blank" rel="noopener noreferrer">${FW.escapeHtml(article.title)}</a>
+      <span class="news-meta">${FW.escapeHtml(meta)}</span>`;
+  }
+
+  newsSection(evt) {
+    const news = evt._news;
+    if (!news || (!news.local.length && !news.province.length)) return '';
+    const items = (articles) =>
+      `<ul class="news-list">${articles.map((a) => `<li>${this.articleLink(a)}</li>`).join('')}</ul>`;
+    if (news.local.length) {
+      return `<h3 class="facts-title">En prensa <small>(noticias que nombran este municipio esos días)</small></h3>
+        ${items(news.local)}
+        <p class="news-note">Contraste automático con Google News. Una noticia no confirma que este foco sea ese incendio. Los enlaces pasan por Google, que la primera vez puede pedir consentimiento de cookies. <a href="/sources#noticias">Cómo se buscan</a></p>`;
+    }
+    return `<h3 class="facts-title">Prensa de la provincia <small>(no nombra este municipio)</small></h3>
+      ${items(news.province)}
+      <p class="news-note">Incendios publicados en la provincia esos días: contexto, no confirmación. <a href="/sources#noticias">Cómo se buscan</a></p>`;
   }
 
   /** Abre el foco de un enlace compartido (?focus=lat,lon) una vez cargado el día. */
@@ -300,7 +386,7 @@ class FireWatchApp {
 
     const counts = stats.by_risk_level || {};
     dayEl.textContent = FW.capitalize(FW.formatDay(this.selectedDate, 'long'));
-    maxEl.textContent = stats.total ? `score máx. ${FW.score(stats.max_risk_score)}` : '';
+    maxEl.textContent = stats.total ? `máx. ${FW.score(stats.max_risk_score)}` : '';
     document.getElementById('kpi-total').textContent = FW.number(stats.total);
     document.getElementById('signature-unit').textContent = stats.total === 1 ? 'foco' : 'focos';
 
@@ -408,13 +494,16 @@ class FireWatchApp {
     this.clusterLayer.clearLayers();
     const markers = this.events.map((evt) => {
       const key = FW.level(evt.risk_level);
+      const news = this.hasLocalNews(evt);
       const marker = L.circleMarker([evt.latitude, evt.longitude], {
         radius: 6 + (evt.risk_score || 0) * 6,
         fillColor: FW.RISK[key].color,
-        color: '#141c21',
-        weight: 1.5,
+        // Aro claro = hay noticias que nombran el municipio esos días.
+        color: news ? '#f3ede0' : '#141c21',
+        weight: news ? 2.5 : 1.5,
         fillOpacity: 0.9,
         riskKey: key,
+        hasNews: news,
       });
       marker.bindPopup(() => this.buildPopupHtml(evt), { maxWidth: 280 });
       marker.on('click', () => this.selectEvent(evt, { fromMap: true }));
@@ -464,7 +553,7 @@ class FireWatchApp {
 
   buildPopupHtml(evt) {
     const f = evt.risk_factors || {};
-    const rows = [['Score', FW.score(evt.risk_score)]];
+    const rows = [['Prob. incendio', FW.score(evt.risk_score)]];
     const pass = this.passLabel(evt);
     if (pass) rows.push(['Paso', pass]);
     if (evt.frp != null) rows.push(['Potencia', `${FW.decimal(evt.frp)} MW`]);
@@ -474,6 +563,8 @@ class FireWatchApp {
         `${FW.decimal(f.temperature_c)} °C · ${FW.decimal(f.relative_humidity, 0)} % HR · ${FW.decimal(f.wind_speed_kmh, 0)} km/h`,
       ]);
     }
+    const local = this.hasLocalNews(evt) ? evt._news.local : [];
+    const more = local.length > 1 ? `<span class="news-meta">y ${local.length - 1} más en el panel</span>` : '';
     return `
       <div class="popup-title">
         <span>${FW.escapeHtml(this.placeLabel(evt))}</span>
@@ -481,7 +572,8 @@ class FireWatchApp {
       </div>
       <dl class="popup-rows">
         ${rows.map(([k, v]) => `<dt>${k}</dt><dd>${FW.escapeHtml(v)}</dd>`).join('')}
-      </dl>`;
+      </dl>
+      ${local.length ? `<div class="popup-news"><span class="popup-news-label">En prensa</span>${this.articleLink(local[0])}${more}</div>` : ''}`;
   }
 
   // ------------------------------------------------------------------
@@ -492,13 +584,17 @@ class FireWatchApp {
     const container = document.getElementById('events-list');
     const count = document.getElementById('event-count');
 
-    count.textContent =
-      this.totalEvents > this.events.length
+    const filtered = this.newsToggle.checked;
+    count.textContent = filtered
+      ? `${FW.number(this.events.length)} con noticia`
+      : this.totalEvents > this.events.length
         ? `${FW.number(this.events.length)} de ${FW.number(this.totalEvents)}`
         : FW.number(this.events.length);
 
     if (!this.events.length) {
-      container.innerHTML = this.riskSelect.value
+      container.innerHTML = filtered && this.dayEvents.length
+        ? '<div class="placeholder">Ningún foco de este día tiene noticias que nombren su municipio.</div>'
+        : this.riskSelect.value
         ? '<div class="placeholder">Ningún foco de este nivel. Elige «Todos» para ver el resto.</div>'
         : '<div class="placeholder">No hay focos este día.</div>';
       return;
@@ -514,7 +610,9 @@ class FireWatchApp {
       const details = [FW.RISK[key].label];
       if (evt.acq_time) details.push(`${evt.acq_time} UTC`);
       if (evt.frp != null) details.push(`${FW.decimal(evt.frp)} MW`);
-      else if (evt.brightness) details.push(`${evt.brightness.toFixed(0)} K`);
+      if (evt.persistent_days >= 10) details.push('fuente persistente');
+      else if (evt.cluster_size > 1) details.push(`${evt.cluster_size} juntos`);
+      if (this.hasLocalNews(evt)) details.push('en prensa');
       row.innerHTML = `
         <span class="tick lvl-${key}" aria-hidden="true"></span>
         <span class="event-place">${FW.escapeHtml(this.placeLabel(evt))}</span>
@@ -525,7 +623,7 @@ class FireWatchApp {
     });
     container.replaceChildren(fragment);
 
-    if (this.totalEvents > this.events.length) {
+    if (!filtered && this.totalEvents > this.events.length) {
       const more = document.createElement('p');
       more.className = 'list-more';
       more.textContent = `Se muestran los ${FW.number(this.events.length)} focos de mayor score. El CSV los incluye todos.`;
@@ -590,6 +688,10 @@ class FireWatchApp {
       : 'Localidad sin resolver<small>Pendiente de geocodificar</small>';
 
     const dry = f.fuel_moisture_pct != null && f.fuel_moisture_pct < 10;
+    // Mismo umbral que el informe del modelo: con focos en 10 de los 60 días
+    // previos, ninguno de 2026 resultó ser un incendio confirmado.
+    const persistent = evt.persistent_days != null && evt.persistent_days >= 10;
+    const count = (n, one, many) => (n == null ? 'N/D' : `${n} ${n === 1 ? one : many}`);
     const pass = this.passLabel(evt);
     const satellite = FW.satelliteName(evt.satellite);
     const confidence = FW.confidenceLabel(evt.confidence);
@@ -600,17 +702,23 @@ class FireWatchApp {
         <strong style="color:${FW.RISK[key].color}">${FW.score(evt.risk_score)}</strong>
         ${FW.riskBadge(key)}
       </div>
+      <p class="inspector-caption">Probabilidad estimada de que forme parte de un incendio forestal
+        confirmado de 10&nbsp;ha o más. <a href="/sources#riesgo">Cómo se calcula</a></p>
+      ${persistent ? '<p class="inspector-flag">Fuente persistente: este punto arde casi a diario. Suele ser una industria, una antorcha o un vertedero, no un incendio.</p>' : ''}
+      ${this.newsSection(evt)}
       <h3 class="facts-title">Detección</h3>
       <dl class="facts">
         ${fact('Fecha', FW.formatDay(evt.acq_date, 'shortYear'))}
         ${fact('Paso del satélite', pass || 'N/D')}
         ${fact('Potencia radiativa', value(evt.frp, 'MW'))}
+        ${fact('Focos a menos de 2 km ese día', count(evt.cluster_size, 'foco', 'focos'))}
+        <div><dt>Días con focos aquí (60 previos)</dt><dd class="${persistent ? 'warn' : ''}">${FW.escapeHtml(count(evt.persistent_days, 'día', 'días'))}</dd></div>
         ${fact('Brillo del píxel', value(evt.brightness, 'K'))}
         ${fact('Satélite', satellite || 'N/D')}
         ${fact('Confianza', confidence || 'N/D')}
         ${fact('Coordenadas', this.coords(evt), ' class="wide"')}
       </dl>
-      <h3 class="facts-title">Meteorología en el paso</h3>
+      <h3 class="facts-title">Meteorología en el paso <small>(contexto; no entra en el cálculo)</small></h3>
       <dl class="facts">
         <div><dt>Humedad del combustible</dt><dd class="${dry ? 'warn' : ''}">${FW.escapeHtml(value(f.fuel_moisture_pct, '%'))}</dd></div>
         ${fact('Temperatura (2 m)', value(f.temperature_c, '°C'))}

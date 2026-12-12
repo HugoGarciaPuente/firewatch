@@ -33,9 +33,10 @@ const FW = (() => {
     minimumFractionDigits: 1,
     maximumFractionDigits: 1,
   });
+  // El score de un foco es una probabilidad: se muestra en porcentaje entero.
   const scoreFormat = new Intl.NumberFormat(LOCALE, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
+    style: 'percent',
+    maximumFractionDigits: 0,
   });
 
   const RISK = {

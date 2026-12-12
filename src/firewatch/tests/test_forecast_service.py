@@ -3,7 +3,6 @@
 from datetime import date
 
 from firewatch.services.forecast import (
-    ensure_predictions_table,
     upsert_predictions,
 )
 
@@ -49,23 +48,6 @@ def _prediction(**overrides):
     }
     prediction.update(overrides)
     return prediction
-
-
-def test_ensure_table_creates_the_prediction_schema():
-    conn = FakeConn()
-
-    ensure_predictions_table(conn)
-
-    statements = [sql for sql, _ in conn.log]
-    assert any(
-        "CREATE TABLE IF NOT EXISTS fire_predictions" in sql for sql in statements
-    )
-    assert any(
-        "PRIMARY KEY (target_date, province_code, model_name)" in sql
-        for sql in statements
-    )
-    assert any("fire_predictions_date_prob_idx" in sql for sql in statements)
-    assert conn.commits == 1
 
 
 def test_upsert_is_idempotent_on_the_daily_natural_key():

@@ -48,7 +48,6 @@ def test_openapi_document_generated():
     assert response.status_code == 200
     paths = response.json()["paths"]
     assert "/api/v1/fire/events" in paths
-    assert "/api/v1/fire/ingest" in paths
     assert "/api/v1/fire/stats" in paths
     # Verify risk query parameters are documented
     parameters = [p["name"] for p in paths["/api/v1/fire/events"]["get"]["parameters"]]
@@ -167,7 +166,7 @@ def test_locality_stats_shapes_the_aggregations(
     """The endpoint exposes totals, levels, rankings and daily, for a day or a range."""
     from datetime import date
 
-    from firewatch.api import endpoints as ep
+    import psycopg2
 
     class FakeCursor:
         def __init__(self, calls):
@@ -188,11 +187,11 @@ def test_locality_stats_shapes_the_aggregations(
                 ]
             elif "GROUP BY risk_level" in sql:
                 self._rows = [("high", 400), ("moderate", 350), ("low", 267)]
-            elif "GROUP BY 1, 2, 3, 4" in sql:
+            elif "GROUP BY 1, 2" in sql:
                 self._rows = [
                     ("Cedillo", "Cáceres", "Extremadura", "España", 31, 10, 0.8)
                 ]
-            elif "GROUP BY 1, 2, 3" in sql:
+            elif "GROUP BY p.name" in sql:
                 self._rows = [
                     ("Cáceres", "Extremadura", "España", 120, 15, 40, 0.82)
                 ]
@@ -216,7 +215,7 @@ def test_locality_stats_shapes_the_aggregations(
             pass
 
     conn = FakeConn()
-    monkeypatch.setattr(ep.psycopg2, "connect", lambda *args, **kwargs: conn)
+    monkeypatch.setattr(psycopg2, "connect", lambda *args, **kwargs: conn)
 
     response = authed.get(f"/api/v1/fire/locality-stats?{query}&limit=5")
 
@@ -259,60 +258,11 @@ def test_locality_stats_shapes_the_aggregations(
             assert expected_filters["province"] in params
 
 
-def test_list_provinces_returns_selector_options(authed, monkeypatch):
-    """The selector needs every province, not only the top N of the ranking."""
-    from firewatch.api import endpoints as ep
-
-    class FakeCursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def execute(self, sql, params=None):
-            assert "GROUP BY 1, 2, 3" in sql
-            self._rows = [
-                ("Ariège", "Occitanie", "France", 40),
-                ("Badajoz", "Extremadura", "España", 148),
-            ]
-
-        def fetchall(self):
-            return self._rows
-
-    class FakeConn:
-        def cursor(self, *args, **kwargs):
-            return FakeCursor()
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(ep.psycopg2, "connect", lambda *args, **kwargs: FakeConn())
-
-    response = authed.get("/api/v1/fire/provinces")
-
-    assert response.status_code == 200
-    assert response.json() == [
-        {
-            "province": "Ariège",
-            "community": "Occitanie",
-            "country": "France",
-            "events": 40,
-        },
-        {
-            "province": "Badajoz",
-            "community": "Extremadura",
-            "country": "España",
-            "events": 148,
-        },
-    ]
-
-
 def test_forecast_defaults_to_latest_date_and_model(authed, monkeypatch):
     """The dashboard must open on the latest forecast, not on an empty today."""
     from datetime import date, datetime, timezone
 
-    from firewatch.api import endpoints as ep
+    import psycopg2
 
     class FakeCursor:
         def __init__(self):
@@ -372,7 +322,7 @@ def test_forecast_defaults_to_latest_date_and_model(authed, monkeypatch):
             pass
 
     conn = FakeConn()
-    monkeypatch.setattr(ep.psycopg2, "connect", lambda *args, **kwargs: conn)
+    monkeypatch.setattr(psycopg2, "connect", lambda *args, **kwargs: conn)
 
     response = authed.get("/api/v1/fire/forecast")
 
@@ -411,7 +361,7 @@ def test_forecast_defaults_to_latest_date_and_model(authed, monkeypatch):
 
 
 def test_forecast_returns_404_for_an_absent_date(authed, monkeypatch):
-    from firewatch.api import endpoints as ep
+    import psycopg2
 
     class FakeCursor:
         def __enter__(self):
@@ -436,7 +386,7 @@ def test_forecast_returns_404_for_an_absent_date(authed, monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(ep.psycopg2, "connect", lambda *args, **kwargs: FakeConn())
+    monkeypatch.setattr(psycopg2, "connect", lambda *args, **kwargs: FakeConn())
 
     response = authed.get("/api/v1/fire/forecast?date=2026-10-30")
 
@@ -445,7 +395,7 @@ def test_forecast_returns_404_for_an_absent_date(authed, monkeypatch):
 
 
 def test_forecast_returns_404_when_the_table_is_empty(authed, monkeypatch):
-    from firewatch.api import endpoints as ep
+    import psycopg2
 
     class FakeCursor:
         def __enter__(self):
@@ -470,7 +420,7 @@ def test_forecast_returns_404_when_the_table_is_empty(authed, monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(ep.psycopg2, "connect", lambda *args, **kwargs: FakeConn())
+    monkeypatch.setattr(psycopg2, "connect", lambda *args, **kwargs: FakeConn())
 
     response = authed.get("/api/v1/fire/forecast")
 
@@ -517,7 +467,7 @@ def test_events_reports_the_total_before_the_limit(authed, monkeypatch):
     """A day with more points than `limit` must not look complete."""
     from datetime import date
 
-    from firewatch.api import endpoints as ep
+    import psycopg2
 
     rows = [
         {
@@ -558,7 +508,7 @@ def test_events_reports_the_total_before_the_limit(authed, monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(ep.psycopg2, "connect", lambda *args, **kwargs: FakeConn())
+    monkeypatch.setattr(psycopg2, "connect", lambda *args, **kwargs: FakeConn())
 
     response = authed.get("/api/v1/fire/events?date=2026-08-12&limit=2")
 
@@ -581,37 +531,6 @@ def test_database_outage_is_a_503_without_driver_details(authed, monkeypatch):
         response = authed.get(path)
         assert response.status_code == 503, path
         assert "db.internal" not in response.text
-
-
-def test_ingest_accepts_the_api_key_for_automation(monkeypatch):
-    """Automation should not have to fake a browser login to trigger an ingest."""
-    from firewatch.api import endpoints as ep
-
-    scheduled = []
-    monkeypatch.setattr(ep, "_run_ingest", lambda *args: scheduled.append(args))
-
-    anonymous = TestClient(app)
-    assert anonymous.post("/api/v1/fire/ingest").status_code == 401
-
-    response = anonymous.post(
-        "/api/v1/fire/ingest?date=2026-08-12", headers={"X-API-Key": API_KEY}
-    )
-    assert response.status_code == 202
-    assert response.json()["date"] == "2026-08-12"
-    assert len(scheduled) == 1
-
-
-def test_ingest_rejects_a_bad_date_before_scheduling(monkeypatch):
-    from firewatch.api import endpoints as ep
-
-    scheduled = []
-    monkeypatch.setattr(ep, "_run_ingest", lambda *args: scheduled.append(args))
-
-    response = TestClient(app).post(
-        "/api/v1/fire/ingest?date=12/08/2026", headers={"X-API-Key": API_KEY}
-    )
-    assert response.status_code == 422
-    assert scheduled == []
 
 
 def test_meta_exposes_version_and_tiles(authed):
@@ -880,12 +799,8 @@ def public_mode(monkeypatch):
     return settings
 
 
-def test_public_mode_opens_reads_but_never_ingest(public_mode, monkeypatch):
-    """PUBLIC_ACCESS publishes the read side only; launching FIRMS ingests stays keyed."""
-    from firewatch.api import endpoints as ep
-
-    scheduled = []
-    monkeypatch.setattr(ep, "_run_ingest", lambda *args: scheduled.append(args))
+def test_public_mode_opens_the_read_side(public_mode):
+    """PUBLIC_ACCESS publishes pages and reads; nothing else changes."""
     anonymous = TestClient(app)
 
     for page in ("/dashboard", "/stats", "/forecast", "/sources", "/static/app.js"):
@@ -896,8 +811,18 @@ def test_public_mode_opens_reads_but_never_ingest(public_mode, monkeypatch):
     assert meta["public"] is True
     assert meta["authenticated"] is False
 
-    assert anonymous.post("/api/v1/fire/ingest").status_code == 401
-    assert scheduled == []
+
+def test_the_api_has_no_write_route_besides_authentication():
+    """Ingest is the refresh service or the CLI. A POST under /api/ would reopen
+    the attack surface removed in 1.2 (an HTTP trigger for FIRMS + Kafka)."""
+    paths = app.openapi()["paths"]
+    assert "/api/v1/fire/events" in paths
+    writes = {
+        path: sorted(set(operations) - {"get", "head"})
+        for path, operations in paths.items()
+        if set(operations) - {"get", "head"} and not path.startswith("/auth/")
+    }
+    assert writes == {}
 
 
 def test_public_mode_sends_the_login_page_to_the_dashboard(public_mode):
@@ -984,7 +909,7 @@ class _ScriptedCursor:
 
 
 def _scripted_db(monkeypatch, one=(), many=()):
-    from firewatch.api import endpoints as ep
+    import psycopg2
 
     log: list = []
     cursor = _ScriptedCursor(log, one, many)
@@ -996,7 +921,7 @@ def _scripted_db(monkeypatch, one=(), many=()):
         def close(self):
             pass
 
-    monkeypatch.setattr(ep.psycopg2, "connect", lambda *args, **kwargs: Conn())
+    monkeypatch.setattr(psycopg2, "connect", lambda *args, **kwargs: Conn())
     return log
 
 
@@ -1081,3 +1006,74 @@ def test_status_is_degraded_when_ingest_stalls_and_no_forecast_exists(authed, mo
 
 def test_status_requires_a_reader():
     assert client.get("/api/v1/status").status_code == 401
+
+
+def _news_db(monkeypatch, table_exists, rows):
+    import psycopg2
+
+    executed = []
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+
+        def fetchone(self):
+            return (table_exists,)
+
+        def fetchall(self):
+            return rows
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(psycopg2, "connect", lambda *args, **kwargs: FakeConn())
+    return executed
+
+
+def test_news_groups_articles_by_episode(authed, monkeypatch):
+    from datetime import date, datetime, timezone
+
+    published = datetime(2026, 8, 14, 7, tzinfo=timezone.utc)
+    episode = ("21", "Niebla", date(2026, 8, 13), date(2026, 8, 20), "municipality")
+    rows = [
+        (*episode, "El incendio de Niebla supera las 8.000 ha", "https://n/1", "EL PAÍS", published),
+        (*episode, "Estabilizado el incendio de Niebla", "https://n/2", "20 Minutos", published),
+        # Otro episodio del mismo municipio que también cubre el día, con una
+        # noticia repetida: se fusiona en uno.
+        ("21", "Niebla", date(2026, 8, 15), date(2026, 8, 22), "municipality",
+         "Estabilizado el incendio de Niebla", "https://n/2", "20 Minutos", published),
+        ("21", "Villarrasa", date(2026, 8, 14), date(2026, 8, 14), "province",
+         "Nuevo incendio forestal en Huelva", "https://n/3", None, published),
+    ]
+    executed = _news_db(monkeypatch, True, rows)
+
+    response = authed.get("/api/v1/fire/news?date=2026-08-15")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [(e["municipality"], e["match_level"], len(e["articles"])) for e in body] == [
+        ("Niebla", "municipality", 2),
+        ("Villarrasa", "province", 1),
+    ]
+    assert body[0]["articles"][0]["url"] == "https://n/1"
+    assert (body[0]["first_date"], body[0]["last_date"]) == ("2026-08-13", "2026-08-22")
+    assert executed[-1][1] == {"day": "2026-08-15"}
+
+
+def test_news_is_empty_before_the_first_news_run(authed, monkeypatch):
+    _news_db(monkeypatch, False, [])
+
+    response = authed.get("/api/v1/fire/news?date=2026-08-15")
+
+    assert response.status_code == 200
+    assert response.json() == []

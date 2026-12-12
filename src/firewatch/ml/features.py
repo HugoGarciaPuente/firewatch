@@ -9,6 +9,12 @@ worse than reanalysis.
 
 Antecedent features (``days_since_rain``, the 7-day precipitation sum and the
 lags) use only days before D. They do not peek at the target day.
+
+The Canadian Fire Weather Index codes (``firewatch.ml.fwi``) are computed for
+day D from the series up to D, like the forecast EFFIS publishes. They restart
+every 1 January with the standard start values: the drought code keeps months of
+memory in dry provinces, and a restart is the only way inference (which fetches
+history from 1 January) computes exactly what training saw.
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from firewatch.ml.fwi import FWI_COLUMNS, fwi_series
 from firewatch.services.provinces import PROVINCES
 
 logger = logging.getLogger(__name__)
@@ -46,6 +53,7 @@ NUMERIC_FEATURES = (
     "precip_sum_7",
     "tmax_mean_7",
     "days_since_rain",
+    *FWI_COLUMNS,
 )
 
 FEATURES = (*CATEGORICAL_FEATURES, *NUMERIC_FEATURES)
@@ -130,6 +138,7 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
     for _, group in frame.groupby("province_code", sort=False):
         groups.append(_add_province_history(group))
     frame = pd.concat(groups, ignore_index=True)
+    frame = add_fwi(frame)
 
     before = len(frame)
     frame = frame.dropna(subset=list(NUMERIC_FEATURES)).reset_index(drop=True)
@@ -188,6 +197,32 @@ def _add_province_history(group: pd.DataFrame) -> pd.DataFrame:
     ]
     group.loc[first, lag_columns] = np.nan
     return group
+
+
+def add_fwi(frame: pd.DataFrame) -> pd.DataFrame:
+    """FFMC, DMC, DC, ISI, BUI y FWI por provincia, reiniciados cada 1 de enero.
+
+    ``frame`` debe estar ordenado por provincia y día. Un año incompleto (la
+    inferencia arranca el 1 de enero del año objetivo) da los mismos valores que
+    la serie completa del entrenamiento para los días que comparten.
+    """
+    frame = frame.copy()
+    values = {column: np.full(len(frame), np.nan) for column in FWI_COLUMNS}
+    keys = [frame["province_code"], frame["day"].dt.year]
+    for _, group in frame.groupby(keys, sort=False):
+        rows = fwi_series(
+            group["tmax_c"].astype(float),
+            group["rh_min"].astype(float),
+            group["wind_max_kmh"].astype(float),
+            group["precip_mm"].astype(float),
+            group["day"].dt.month,
+        )
+        positions = frame.index.get_indexer(group.index)
+        for column in FWI_COLUMNS:
+            values[column][positions] = [row[column] for row in rows]
+    for column in FWI_COLUMNS:
+        frame[column] = values[column]
+    return frame
 
 
 def vapour_pressure_deficit(

@@ -195,6 +195,10 @@ def test_enrich_detections_enriches_good_days_and_still_reports_a_failed_one(mon
         runner, "enrich_detections",
         lambda conn, records: enriched_days.append(records[0]["acq_date"]) or 1,
     )
+    rescored = []
+    monkeypatch.setattr(
+        runner, "refresh_detection_context", lambda conn, dates: rescored.append(dates) or 0
+    )
 
     args = runner.build_parser().parse_args(
         ["enrich-detections", "--regions", "canarias",
@@ -203,6 +207,8 @@ def test_enrich_detections_enriches_good_days_and_still_reports_a_failed_one(mon
 
     assert runner.cmd_enrich_detections(args) == 1
     assert enriched_days == ["2026-12-01", "2026-12-03"]
+    # FRP feeds the score: every requested day is rescored once enrichment wrote rows.
+    assert [str(d) for d in rescored[0]] == ["2026-12-01", "2026-12-02", "2026-12-03"]
     assert Conn.closed
 
 
@@ -263,7 +269,7 @@ def test_geocode_backfill_leaves_failed_rows_null_and_returns_error(monkeypatch)
         "psycopg2",
         types.SimpleNamespace(connect=lambda dsn: conn),
     )
-    monkeypatch.setattr(runner, "_ensure_table", lambda c: None)
+    monkeypatch.setattr(runner, "migrate", lambda c: [])
     monkeypatch.setattr(
         "firewatch.clients.geocode.GeoCodeClient",
         FakeGeocode,
@@ -432,10 +438,11 @@ def test_forecast_dry_run_does_not_touch_the_database(monkeypatch, tmp_path, cap
     from firewatch.ml.features import FEATURES
 
     target = dt.date(2026, 10, 29)
-    start = target - dt.timedelta(days=35)
+    # The FWI codes restart on 1 January: the run must fetch from there.
+    start = dt.date(2026, 1, 1)
     rows = []
     for code in ("01", "02"):
-        for offset in range(36):
+        for offset in range((target - start).days + 1):
             day = start + dt.timedelta(days=offset)
             rows.append(
                 {

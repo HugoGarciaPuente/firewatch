@@ -22,61 +22,6 @@ from firewatch.services.provinces import normalize_province
 logger = logging.getLogger(__name__)
 
 
-def ensure_confirmed_fires_table(conn) -> None:
-    """Crea la tabla de etiquetas y sus índices si no existen."""
-    with conn.cursor() as cur:
-        cur.execute("CREATE EXTENSION IF NOT EXISTS postgis;")
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS confirmed_fires (
-                source VARCHAR(32) NOT NULL,
-                source_id TEXT NOT NULL,
-                country VARCHAR(2),
-                firedate DATE NOT NULL,
-                firedate_ts TIMESTAMPTZ,
-                province TEXT,
-                -- Código INE de provincia (dos dígitos). EFFIS publica islas y
-                -- nombres bilingües; se normaliza con services/provinces.py.
-                province_code CHAR(2),
-                municipality TEXT,
-                -- Código INE municipal. EFFIS no lo publica; se rellena después.
-                municipality_code TEXT,
-                area_ha DOUBLE PRECISION,
-                latitude DOUBLE PRECISION NOT NULL,
-                longitude DOUBLE PRECISION NOT NULL,
-                bbox DOUBLE PRECISION[],
-                last_update TIMESTAMPTZ,
-                geom geometry(Point, 4326),
-                ingested_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                CONSTRAINT confirmed_fires_natural_key PRIMARY KEY (source, source_id)
-            );
-            """
-        )
-        cur.execute(
-            """
-            CREATE INDEX IF NOT EXISTS confirmed_fires_firedate_idx
-                ON confirmed_fires (firedate);
-            CREATE INDEX IF NOT EXISTS confirmed_fires_province_idx
-                ON confirmed_fires (province);
-            CREATE INDEX IF NOT EXISTS confirmed_fires_municipality_idx
-                ON confirmed_fires (municipality);
-            CREATE INDEX IF NOT EXISTS confirmed_fires_geom_idx
-                ON confirmed_fires USING GIST (geom);
-            """
-        )
-        # La tabla ya existía antes de introducir el nivel provincial. El
-        # ALTER es idempotente y evita exigir una migración manual.
-        cur.execute(
-            """
-            ALTER TABLE confirmed_fires
-                ADD COLUMN IF NOT EXISTS province_code CHAR(2);
-            CREATE INDEX IF NOT EXISTS confirmed_fires_province_code_idx
-                ON confirmed_fires (province_code);
-            """
-        )
-    conn.commit()
-
-
 def upsert_confirmed_fires(conn, records: Iterable[Dict]) -> int:
     """Inserta o actualiza etiquetas y devuelve cuántas se escribieron.
 

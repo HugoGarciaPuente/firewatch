@@ -16,41 +16,6 @@ from __future__ import annotations
 from typing import Dict, Iterable
 
 
-def ensure_predictions_table(conn) -> None:
-    """Crea la tabla de predicciones y su índice si no existen."""
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS fire_predictions (
-                target_date DATE NOT NULL,
-                province_code TEXT NOT NULL,
-                province_name TEXT NOT NULL,
-                -- Score crudo del HGB: ordena mejor, pero no es una
-                -- probabilidad calibrada. Se guarda junto al calibrado para
-                -- que la API pueda elegir sin recalcular el modelo.
-                probability DOUBLE PRECISION NOT NULL
-                    CHECK (probability >= 0 AND probability <= 1),
-                probability_calibrated DOUBLE PRECISION NOT NULL
-                    CHECK (probability_calibrated >= 0 AND probability_calibrated <= 1),
-                model_name TEXT NOT NULL,
-                model_version TEXT NOT NULL,
-                weather_source TEXT NOT NULL
-                    DEFAULT 'open-meteo-archive+forecast',
-                generated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                CONSTRAINT fire_predictions_natural_key
-                    PRIMARY KEY (target_date, province_code, model_name)
-            );
-            """
-        )
-        cur.execute(
-            """
-            CREATE INDEX IF NOT EXISTS fire_predictions_date_prob_idx
-                ON fire_predictions (target_date, probability DESC);
-            """
-        )
-    conn.commit()
-
-
 def upsert_predictions(conn, predictions: Iterable[Dict]) -> int:
     """Inserta o actualiza predicciones y devuelve cuántas se escribieron.
 

@@ -13,8 +13,10 @@ necesidad de levantar la API HTTP:
     province-weather : descargar la serie diaria de Open-Meteo por provincia
     forecast  : predecir el siguiente día UTC para las 52 provincias (o bucle)
     purge-out-of-scope : borrar focos guardados fuera de FIREWATCH_COUNTRY_CODES
-    normalize-provinces: unificar los nombres de provincia guardados con el catálogo INE
     enrich-detections  : completar hora, FRP, confianza y satélite de focos ya guardados
+    news      : contrastar los episodios de focos con noticias publicadas
+    migrate   : aplicar las migraciones pendientes del esquema
+    rescore   : recalcular contexto y score de los focos (todos o un rango)
 
 Uso:
     python -m firewatch.runner ingest  [--bbox S,W,N,E] [--date AAAA-MM-DD] [--dry-run]
@@ -27,7 +29,9 @@ Uso:
     python -m firewatch.runner province-weather [--start-date D] [--end-date D]
     python -m firewatch.runner forecast [--date AAAA-MM-DD] [--model RUTA] [--loop] [--dry-run]
     python -m firewatch.runner purge-out-of-scope [--dry-run]
-    python -m firewatch.runner normalize-provinces [--dry-run]
+    python -m firewatch.runner news [--start-date D] [--end-date D] [--loop]
+    python -m firewatch.runner migrate
+    python -m firewatch.runner rescore [--start-date D] [--end-date D]
     python -m firewatch.runner enrich-detections --start-date D --end-date D [--source S]
 
 Flujo E2E típico (en dos terminales):
@@ -47,15 +51,16 @@ from pathlib import Path
 import time
 
 from firewatch.clients.firms import FirmsClient
+from firewatch.heartbeat import beat
 from firewatch.config import resolve_regions, settings, tracked_country_codes
 from firewatch.services.ingestion import create_producer, run_ingestion
+from firewatch.db import migrate
 from firewatch.services.processing import (
-    _ensure_table,
     consume_and_process,
     create_consumer,
     enrich_detections,
-    normalize_stored_provinces,
     purge_out_of_scope,
+    refresh_detection_context,
 )
 
 logger = logging.getLogger("firewatch.runner")
@@ -387,6 +392,7 @@ def cmd_daily(args: argparse.Namespace) -> int:
                     rc,
                 )
                 return rc
+            beat()
             logger.info("Próxima ejecución en %d min.", args.interval_minutes)
             time.sleep(interval)
     except KeyboardInterrupt:
@@ -438,9 +444,7 @@ def cmd_geocode_backfill(args: argparse.Namespace) -> int:
 
     conn = psycopg2.connect(settings.POSTGRES_DSN)
     try:
-        # Use the same schema initializer as the consumer. A minimal table here
-        # would make the processor fail later on its scan/track migrations.
-        _ensure_table(conn)
+        migrate(conn)
 
         where = "locality IS NULL"
         if args.recheck:
@@ -493,9 +497,17 @@ def cmd_geocode_backfill(args: argparse.Namespace) -> int:
 
                 with conn.cursor() as cur:
                     if location:
+                        # La provincia del geocodificador gana a la del polígono
+                        # (límites OSM exactos en la frontera entre provincias).
                         cur.execute(
-                            "UPDATE fire_events SET locality = %s::jsonb WHERE id = %s",
-                            (json.dumps(location, ensure_ascii=False), row_id),
+                            "UPDATE fire_events SET locality = %s::jsonb, "
+                            "province_code = COALESCE(firewatch_province_for("
+                            "latitude, longitude, %s), province_code) WHERE id = %s",
+                            (
+                                json.dumps(location, ensure_ascii=False),
+                                location.get("province_code"),
+                                row_id,
+                            ),
                         )
                         filled += 1
                     else:
@@ -593,7 +605,6 @@ def cmd_labels(args: argparse.Namespace) -> int:
     from firewatch.clients.effis import EffisClient
     from firewatch.services.labels import (
         count_confirmed_fires,
-        ensure_confirmed_fires_table,
         upsert_confirmed_fires,
     )
 
@@ -603,7 +614,7 @@ def cmd_labels(args: argparse.Namespace) -> int:
             import psycopg2
 
             conn = psycopg2.connect(settings.POSTGRES_DSN)
-            ensure_confirmed_fires_table(conn)
+            migrate(conn)
 
         client = EffisClient(page_size=args.page_size)
         try:
@@ -659,14 +670,11 @@ def cmd_map_provinces(args: argparse.Namespace) -> int:
     """
     import psycopg2
 
-    from firewatch.services.labels import (
-        ensure_confirmed_fires_table,
-        map_province_codes,
-    )
+    from firewatch.services.labels import map_province_codes
 
     conn = psycopg2.connect(settings.POSTGRES_DSN)
     try:
-        ensure_confirmed_fires_table(conn)
+        migrate(conn)
         affected, unmatched = map_province_codes(conn, dry_run=args.dry_run)
     finally:
         conn.close()
@@ -949,6 +957,8 @@ def cmd_forecast(args: argparse.Namespace) -> int:
                         "previous predictions and retrying.",
                         code,
                     )
+                else:
+                    beat()
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
@@ -973,6 +983,7 @@ def _forecast_once(args: argparse.Namespace) -> int:
         ForecastError,
         artifact_version,
         build_forecast_frame,
+        history_start,
         load_artifact,
         predict_frame,
     )
@@ -1013,7 +1024,10 @@ def _forecast_once(args: argparse.Namespace) -> int:
         logger.error("%s", exc)
         return 1
 
-    start = target - timedelta(days=args.history_days)
+    # Los códigos FWI se reinician cada 1 de enero: la historia llega hasta ese
+    # día aunque --history-days pida menos. Es una petición por provincia igual.
+    start = history_start(target, args.history_days)
+    history_days = (target - start).days
     logger.info(
         "Forecast %s: %d province(s), history %s .. %s, model %s-%s",
         target,
@@ -1045,7 +1059,7 @@ def _forecast_once(args: argparse.Namespace) -> int:
                     province,
                     start,
                     target,
-                    args.history_days,
+                    history_days,
                 )
             except (RuntimeError, ValueError) as exc:
                 # Una provincia no invalida el diagnóstico de las demás; el
@@ -1103,10 +1117,7 @@ def _forecast_once(args: argparse.Namespace) -> int:
 
     import psycopg2
 
-    from firewatch.services.forecast import (
-        ensure_predictions_table,
-        upsert_predictions,
-    )
+    from firewatch.services.forecast import upsert_predictions
 
     records = [
         {
@@ -1129,7 +1140,7 @@ def _forecast_once(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        ensure_predictions_table(conn)
+        migrate(conn)
         written = upsert_predictions(conn, records)
     finally:
         conn.close()
@@ -1142,24 +1153,103 @@ def _forecast_once(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_normalize_provinces(args: argparse.Namespace) -> int:
-    """
-    Unifica ``locality.province`` de los focos ya guardados con el catálogo INE.
+def cmd_migrate(args: argparse.Namespace) -> int:
+    """Aplica las migraciones pendientes. Los servicios también lo hacen al arrancar."""
+    import psycopg2
 
-    El geocodificador ya resuelve la provincia al escribir; este comando corrige
-    el histórico anterior (merindades navarras, nombres bilingües). Es
-    idempotente y no llama a Nominatim.
+    conn = psycopg2.connect(settings.POSTGRES_DSN)
+    try:
+        applied = migrate(conn)
+    finally:
+        conn.close()
+    if applied:
+        logger.info("Applied migration(s): %s", ", ".join(map(str, applied)))
+    else:
+        logger.info("Schema is up to date.")
+    return 0
+
+
+def cmd_rescore(args: argparse.Namespace) -> int:
+    """
+    Recalcula grupo, persistencia y score de los focos guardados.
+
+    Necesario tras cambiar ``detection_model.json`` o tras un backfill antiguo.
+    Sin fechas recorre todo el histórico. Idempotente y sin red.
     """
     import psycopg2
 
     conn = psycopg2.connect(settings.POSTGRES_DSN)
     try:
-        changed = normalize_stored_provinces(conn, dry_run=args.dry_run)
+        migrate(conn)
+        with conn.cursor() as cur:
+            cur.execute("SELECT MIN(acq_date), MAX(acq_date) FROM fire_events")
+            first, last = cur.fetchone()
+        if first is None:
+            logger.info("No detections to rescore.")
+            return 0
+        start = date.fromisoformat(args.start_date) if args.start_date else first
+        end = date.fromisoformat(args.end_date) if args.end_date else last
+        # Una sola pasada: los tramos solapaban su cola de 60 días de persistencia
+        # y recalculaban dos veces las mismas filas. Con PostGIS e índices GiST,
+        # todo el histórico (decenas de miles de focos) cabe en una transacción.
+        dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+        changed = refresh_detection_context(conn, dates)
     finally:
         conn.close()
-    verb = "would be renamed" if args.dry_run else "renamed"
-    logger.info("Provinces: %d row(s) %s to the INE catalogue name.", changed, verb)
+    logger.info("Rescore complete: %d detection(s) changed.", changed)
     return 0
+
+
+def cmd_news(args: argparse.Namespace) -> int:
+    """
+    Contrasta los episodios de focos con noticias publicadas (Google News RSS).
+
+    Sin fechas mira los últimos ``--days`` días; con ``--loop`` repite cada
+    ``--interval-minutes``. Un episodio pasado se busca una vez; uno reciente se
+    vuelve a buscar mientras la prensa aún puede publicar. Devuelve 1 si alguna
+    búsqueda falló: un contraste a medias no debe parecer completo.
+    """
+    if args.loop:
+        while True:
+            try:
+                _news_once(args)
+                beat()
+            except Exception:
+                logger.exception("News cycle failed; retrying next cycle")
+            time.sleep(args.interval_minutes * 60)
+    return _news_once(args)
+
+
+def _news_once(args: argparse.Namespace) -> int:
+    import psycopg2
+
+    from firewatch.clients.news import GoogleNewsClient
+    from firewatch.services.news import run_news
+
+    today = datetime.now(timezone.utc).date()
+    end = date.fromisoformat(args.end_date) if args.end_date else today
+    start = (
+        date.fromisoformat(args.start_date)
+        if args.start_date
+        else end - timedelta(days=args.days - 1)
+    )
+    conn = psycopg2.connect(settings.POSTGRES_DSN)
+    client = GoogleNewsClient(min_interval=args.sleep)
+    try:
+        migrate(conn)
+        summary = run_news(conn, client, start, end, today=today, min_score=args.min_score)
+    finally:
+        client.close()
+        conn.close()
+    logger.info(
+        "News %s..%s: %d episode(s), %d searched, %d with local news, "
+        "%d with provincial news only, %d failed",
+        start, end, summary["episodes"], summary["searched"], summary["with_news"],
+        summary["province_only"], summary["failed"],
+    )
+    if summary["rate_limited"]:
+        logger.warning("Google News is rate-limiting; the next cycle resumes where this one stopped.")
+    return 1 if summary["failed"] else 0
 
 
 def cmd_enrich_detections(args: argparse.Namespace) -> int:
@@ -1197,6 +1287,11 @@ def cmd_enrich_detections(args: argparse.Namespace) -> int:
                 if records:
                     updated += enrich_detections(conn, records)
             logger.info("%s: %d row(s) enriched so far", day, updated)
+        # El FRP entra en el score: los días enriquecidos se recalculan.
+        if updated:
+            refresh_detection_context(
+                conn, [start + timedelta(days=i) for i in range((end - start).days + 1)]
+            )
     finally:
         conn.close()
 
@@ -1503,16 +1598,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_purge.set_defaults(func=cmd_purge_out_of_scope)
 
-    p_normalize = sub.add_parser(
-        "normalize-provinces",
-        help="Unificar los nombres de provincia guardados con el catálogo INE (sin red)",
+    p_news = sub.add_parser(
+        "news", help="Contrastar los episodios de focos con noticias publicadas"
     )
-    p_normalize.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Contar las filas afectadas sin modificarlas",
+    p_news.add_argument("--start-date", help="AAAA-MM-DD (por defecto: hoy - days + 1)")
+    p_news.add_argument("--end-date", help="AAAA-MM-DD (por defecto: hoy)")
+    p_news.add_argument("--days", type=int, default=7, help="Días hacia atrás sin fechas (%(default)s)")
+    p_news.add_argument(
+        "--min-score", type=float, default=0.25,
+        help="Riesgo mínimo de un episodio (o 3 focos) para buscarlo (%(default)s)",
     )
-    p_normalize.set_defaults(func=cmd_normalize_provinces)
+    p_news.add_argument("--sleep", type=float, default=6.0, help="Segundos entre búsquedas (%(default)s)")
+    p_news.add_argument("--loop", action="store_true", help="Repetir indefinidamente")
+    p_news.add_argument(
+        "--interval-minutes", type=int, default=int(settings.NEWS_INTERVAL_MINUTES),
+        help="Minutos entre ciclos con --loop (%(default)s)",
+    )
+    p_news.set_defaults(func=cmd_news)
+
+    p_migrate = sub.add_parser("migrate", help="Aplicar las migraciones pendientes del esquema")
+    p_migrate.set_defaults(func=cmd_migrate)
+
+    p_rescore = sub.add_parser(
+        "rescore", help="Recalcular grupo, persistencia y score de los focos guardados"
+    )
+    p_rescore.add_argument("--start-date", help="AAAA-MM-DD (por defecto, el primer foco)")
+    p_rescore.add_argument("--end-date", help="AAAA-MM-DD (por defecto, el último foco)")
+    p_rescore.set_defaults(func=cmd_rescore)
 
     p_enrich = sub.add_parser(
         "enrich-detections",

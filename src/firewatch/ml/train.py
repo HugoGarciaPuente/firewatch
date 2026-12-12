@@ -48,6 +48,14 @@ LOGISTIC_PARAMS = {
     "random_state": 42,
 }
 
+# EFFIS cambió de régimen: hasta 2019 apenas cartografiaba incendios de menos de
+# 20-30 ha; desde 2020 mapea desde ~1 ha, así que la etiqueta de 10 ha no
+# significa exactamente lo mismo en todos los años. Se probó entrenar desde 2020
+# y empeoró la validación 2025 (PR-AUC HGB 0,282 frente a 0,292): tres años
+# menos de datos pesan más que esa inconsistencia, cuya tasa base corrige la
+# calibración isotónica ajustada en 2025. Se entrena con todo el panel.
+TRAIN_START: Optional[str] = None
+
 HGB_PARAMS = {
     "max_iter": 250,
     "learning_rate": 0.03,
@@ -249,6 +257,32 @@ def render_markdown(report: Dict) -> str:
 
     lines += [
         "",
+        "Variables: meteorología del día (reanálisis ERA5 como proxy de la previsión), "
+        "lags y acumulados de los días previos, estacionalidad, provincia y los seis "
+        "índices del sistema canadiense FWI (FFMC, DMC, DC, ISI, BUI, FWI), reiniciados "
+        "cada 1 de enero para que la inferencia calcule exactamente lo mismo.",
+        "",
+        "## Validación 2025 (donde se eligen variables y se calibra)",
+        "",
+        "| Modelo | PR-AUC | Brier | P@5/día |",
+        "|---|---:|---:|---:|",
+    ]
+    for kind, label in (
+        ("climatology", "Climatología"),
+        ("logistic", "Regresión logística"),
+        ("hgb", "HistGradientBoosting"),
+        ("hgb_calibrated", "HGB calibrado"),
+    ):
+        metrics = report["metrics"].get(kind, {}).get("validation", {}).get("all")
+        if not metrics or metrics.get("pr_auc") is None:
+            continue
+        lines.append(
+            f"| {label} | {metrics['pr_auc']:.4f} | {metrics['brier']:.4f} | "
+            f"{metrics['daily_precision_at_k']['5']:.4f} |"
+        )
+
+    lines += [
+        "",
         "## Test 2026 (todas las estaciones)",
         "",
         "| Modelo | PR-AUC | ROC-AUC | Brier | ECE | P@1/día | P@3/día | P@5/día | P@10/día |",
@@ -382,6 +416,7 @@ def run(
     models_dir: Optional[Path | str] = None,
     train_end: str = "2024-12-31",
     valid_end: str = "2025-12-31",
+    train_start: Optional[str] = TRAIN_START,
     include_hgb: bool = True,
     include_importance: bool = True,
 ) -> Dict:
@@ -395,6 +430,8 @@ def run(
     )
 
     train, valid, test = split_dataset(dataset, train_end, valid_end)
+    if train_start:
+        train = train[train["day"] >= pd.Timestamp(train_start)].copy()
     report: Dict = {
         "dataset": _dataset_summary(train, valid, test),
         "features": list(FEATURES),
@@ -404,6 +441,13 @@ def run(
         },
         "notes": {
             "positive_threshold_ha": 10,
+            "train_start": train_start,
+            "label_regime": (
+                "EFFIS maps fires from ~1 ha since 2020; before, rarely under 20-30 ha. "
+                "Training from 2020 was tested and lowered 2025 validation PR-AUC "
+                "(HGB 0.282 vs 0.292), so the whole panel is used; isotonic calibration "
+                "on 2025 corrects the base rate."
+            ),
             "split": f"train <= {train_end}; validation <= {valid_end}; test after",
             "weather": "ERA5 reanalysis as a proxy for the day-D forecast",
         },
@@ -507,6 +551,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directorio de artefactos joblib (por defecto: %(default)s)",
     )
     parser.add_argument(
+        "--train-start",
+        default=TRAIN_START,
+        help="Primer día de entrenamiento (por defecto: todo el panel)",
+    )
+    parser.add_argument(
         "--train-end",
         default="2024-12-31",
         help="Último día de entrenamiento (por defecto: %(default)s)",
@@ -543,6 +592,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         models_dir=args.models_dir,
         train_end=args.train_end,
         valid_end=args.valid_end,
+        train_start=args.train_start,
         include_hgb=not args.no_hgb,
         include_importance=not args.no_importance,
     )

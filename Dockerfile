@@ -87,7 +87,7 @@ CMD ["python", "-m", "firewatch.runner", "forecast", "--loop", "--interval-minut
 # =========================================================================
 FROM base AS api
 
-COPY requirements/base.txt requirements/processing.txt requirements/api.txt ./requirements/
+COPY requirements/base.txt requirements/api.txt ./requirements/
 RUN pip install --no-cache-dir -r requirements/api.txt
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
@@ -96,9 +96,8 @@ RUN pip install --no-cache-dir --no-deps -e .
 USER firewatch
 EXPOSE 8000
 
-# httpx está presente en base.txt y la API lo importa a través de clients/firms.py.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import httpx,sys; sys.exit(0 if httpx.get('http://127.0.0.1:8000/health', timeout=4).status_code==200 else 1)"
+    CMD python -c "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status==200 else 1)"
 
 # --proxy-headers solo confía en X-Forwarded-For/-Proto de las IP listadas en
 # FORWARDED_ALLOW_IPS (por defecto 127.0.0.1). Detrás de un proxy inverso en

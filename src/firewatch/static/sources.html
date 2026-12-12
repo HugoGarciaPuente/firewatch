@@ -13,7 +13,7 @@
   <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
   <link rel="preload" href="/public/fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/public/fonts/barlow-condensed-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/static/style.css?v=25">
+  <link rel="stylesheet" href="/static/style.css?v=27">
 </head>
 <body>
   <a class="skip-link" href="#main">Saltar al contenido</a>
@@ -140,6 +140,25 @@
         </article>
 
         <article class="source">
+          <h3>Google News</h3>
+          <span class="source-role">Noticias para contrastar los focos</span>
+          <p>
+            Búsqueda pública de noticias en español de España (RSS). Para cada episodio de focos
+            se guardan el titular, el medio, la fecha y el enlace; nunca el texto del artículo.
+            Las búsquedas solo contienen el nombre del municipio o de la provincia y palabras
+            como «incendio».
+          </p>
+          <dl class="source-meta">
+            <dt>Fuente</dt>
+            <dd><a href="https://news.google.com/" target="_blank" rel="noopener">news.google.com</a> (RSS de búsqueda)</dd>
+            <dt>Frecuencia</dt>
+            <dd>Cada hora, últimos 7 días</dd>
+            <dt>Derechos</dt>
+            <dd>Los titulares y artículos son de cada medio</dd>
+          </dl>
+        </article>
+
+        <article class="source">
           <h3>Cartografía y librerías</h3>
           <span class="source-role">Visualización</span>
           <p>
@@ -167,22 +186,48 @@
       <div class="method">
         <article id="riesgo">
           <h3>Riesgo de un foco</h3>
-          <p>Índice heurístico por detección. Combina tres señales cuando hay meteorología:</p>
-          <div class="formula">score = 0,45·brillo + 0,35·sequedad + 0,20·viento</div>
+          <p>Probabilidad estimada de que la detección forme parte de un incendio forestal
+            confirmado por EFFIS de 10&nbsp;ha o más. Es una regresión logística ajustada con
+            los focos de 2026 y los incendios cartografiados por EFFIS, y validada sobre meses
+            posteriores a los del ajuste:</p>
           <ul>
-            <li><strong>Brillo:</strong> temperatura del píxel normalizada entre 300&nbsp;K (0) y 400&nbsp;K (1).</li>
-            <li><strong>Sequedad:</strong> humedad de equilibrio del combustible fino (Simard) a partir de temperatura y humedad relativa.</li>
-            <li><strong>Viento:</strong> velocidad a 10&nbsp;m normalizada entre 0 y 60&nbsp;km/h.</li>
+            <li><strong>Focos a menos de 2&nbsp;km el mismo día:</strong> la señal más fuerte; un frente activo da muchos píxeles juntos.</li>
+            <li><strong>Persistencia:</strong> días con focos en el mismo punto (500&nbsp;m) en los 60 anteriores. Una industria, una antorcha o un vertedero arden casi a diario y nunca son incendio: ninguno de los focos con 10 días o más resultó serlo.</li>
+            <li><strong>Potencia radiativa (FRP):</strong> la medida física de la intensidad.</li>
+            <li><strong>Paso nocturno:</strong> las quemas agrícolas son diurnas; un incendio sigue ardiendo de noche.</li>
           </ul>
           <div class="thresholds" aria-label="Umbrales de riesgo">
-            <span class="risk-badge lvl-low">Bajo &lt; 0,25</span>
-            <span class="risk-badge lvl-moderate">Moderado 0,25–0,49</span>
-            <span class="risk-badge lvl-high">Alto 0,50–0,74</span>
-            <span class="risk-badge lvl-extreme">Extremo ≥ 0,75</span>
+            <span class="risk-badge lvl-low">Bajo &lt; 25&nbsp;%</span>
+            <span class="risk-badge lvl-moderate">Moderado 25–49&nbsp;%</span>
+            <span class="risk-badge lvl-high">Alto 50–74&nbsp;%</span>
+            <span class="risk-badge lvl-extreme">Extremo ≥ 75&nbsp;%</span>
           </div>
-          <p class="method-note">Si falta la meteorología, el score es solo el brillo normalizado.
-            La ficha de cada foco muestra además la potencia radiativa (FRP, en megavatios), la
-            hora del paso y la confianza que publica FIRMS; esos datos no entran en el score.</p>
+          <p class="method-note">Contrastado con los incendios confirmados, separa mucho mejor
+            que el índice anterior (brillo, sequedad y viento): área bajo la curva ROC de 0,83
+            frente a 0,57. El brillo del píxel no informa (el sensor se satura) y el viento y la
+            humedad del combustible no añadían nada; la ficha los muestra como contexto. La
+            probabilidad está calibrada en campaña (junio a septiembre); en otoño, con muchas
+            quemas agrícolas, ordena bien pero sobreestima. El grupo y la persistencia se
+            recalculan cuando llegan los pasos siguientes del satélite, así que el riesgo de un
+            foco reciente puede cambiar durante el día.</p>
+        </article>
+
+        <article id="noticias">
+          <h3>Noticias de un foco</h3>
+          <p>Los focos de un mismo municipio en días seguidos forman un episodio. Si no es una
+            fuente persistente y tiene riesgo moderado o más, o al menos tres focos, se buscan
+            noticias publicadas entre la víspera del primer foco y cinco días después del último.
+            Una noticia se enlaza solo si:</p>
+          <ul>
+            <li><strong>Habla de fuego real:</strong> incendio, llamas, quema… Se descartan los fuegos artificiales, la prevención y los incendios domésticos (pisos, coches, contenedores), que el satélite no ve. Los industriales sí cuentan: son lo bastante grandes para dar un foco.</li>
+            <li><strong>Nombra el municipio como lugar del hecho:</strong> «Lousame (A Coruña)» no es una noticia de la ciudad de A Coruña, ni «un pueblo de Badajoz» de la ciudad de Badajoz.</li>
+            <li><strong>Es prensa española:</strong> sin redes sociales ni medios de otros países con municipios homónimos.</li>
+          </ul>
+          <p class="method-note">Si un episodio importante (riesgo alto y cinco focos o más) no
+            tiene ninguna, se muestran como contexto las noticias de incendios de su provincia
+            esos días, marcadas como tales. Es un contraste automático: una noticia no confirma
+            que un foco sea ese incendio, y que no haya noticia no lo descarta. Los episodios
+            recientes se vuelven a buscar cada hora mientras la prensa aún puede publicar.</p>
         </article>
 
         <article>
@@ -254,6 +299,11 @@
           <p>Las teselas del mapa se piden a los servidores de Esri, que reciben tu dirección IP
             como en cualquier mapa web. FireWatch no les envía nada más.</p>
         </div>
+        <div>
+          <strong>Los enlaces a noticias pasan por Google</strong>
+          <p>Al abrir una noticia, Google News te redirige al medio; la primera vez puede pedir
+            tu consentimiento de cookies. La página no carga nada de Google hasta que pulsas.</p>
+        </div>
       </div>
       <p class="contact" id="contact" hidden></p>
     </section>
@@ -269,7 +319,7 @@
     </footer>
   </main>
 
-  <script src="/static/common.js?v=4"></script>
+  <script src="/static/common.js?v=5"></script>
   <script src="/static/sources.js?v=1"></script>
 </body>
 </html>

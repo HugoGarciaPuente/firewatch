@@ -55,13 +55,15 @@ TIERS = {
         "firewatch.services.risk",
         "firewatch.clients.effis",
         "firewatch.clients.weather",
+        "firewatch.clients.news",
+        "firewatch.services.news",
         "firewatch.config",
     ],
     "api": [
         "firewatch.api.main",
         "firewatch.api.auth",
         "firewatch.api.auth_routes",
-        "firewatch.api.endpoints",
+        "firewatch.api.routes",
         "firewatch.config",
     ],
     "forecast": [
@@ -307,10 +309,15 @@ def test_compose_build_targets_are_explicit():
 
 
 def test_each_tier_has_a_distinct_image_tag():
-    """A shared tag hides version drift between running containers."""
+    """A shared tag between tiers hides version drift between running containers.
+
+    Two services of the same tier (processor and news) may share its image.
+    """
     compose = (PACKAGE_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    tags = re.findall(r"^\s{4}image:\s*firewatch:(\S+)", compose, re.M)
-    app_tags = [t for t in tags if t != "local"]
-    assert len(app_tags) == len(set(app_tags)) == len(TIERS), (
-        f"expected {len(TIERS)} distinct firewatch:* tags, found {app_tags}"
+    pairs = set(re.findall(r"^\s+target:\s*(\w+)\s*\n\s+image:\s*firewatch:(\S+)", compose, re.M))
+    targets = {target for target, _ in pairs}
+    tags = {tag for _, tag in pairs}
+    assert targets == set(TIERS)
+    assert len(pairs) == len(targets) == len(tags), (
+        f"each tier needs exactly one firewatch:* tag, found {sorted(pairs)}"
     )

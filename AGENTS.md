@@ -8,34 +8,42 @@ firewatch/
 ├── Dockerfile                 # One Dockerfile, 4 targets: acquisition/processing/forecast/api
 ├── deploy/                    # Caddyfile (HTTPS proxy) + backup.sh (pg_dump loop), profile "production"
 ├── .dockerignore              # Keeps .env and tests out of the image
-├── docker-compose.yml          # 6 services; each app service names its build target
+├── docker-compose.yml          # 7 services; each app service names its build target
 ├── .env.example                # Environment variables template
 ├── .gitignore                 # .env, caches, logs
 ├── pyproject.toml              # Python project config (setuptools + pytest)
 ├── requirements.txt            # Union for local installs (aggregates requirements/api.txt)
 ├── requirements/               # Per-tier dependency split, consumed by Dockerfile --target
 │   ├── README.md               # Why the split exists, and what it does NOT buy
-│   ├── base.txt                # Shared by all four tiers
+│   ├── base.txt                # Shared by all four tiers (python-dotenv only)
 │   ├── acquisition.txt         # refresh  (no psycopg2, no fastapi)
-│   ├── processing.txt          # processor (no fastapi)
+│   ├── processing.txt          # processor + news (no fastapi)
 │   ├── forecast.txt            # forecast worker (pandas/sklearn, no fastapi)
-│   └── api.txt                 # api (everything)
+│   └── api.txt                 # api (psycopg2 + web stack; no Kafka, no httpx)
 ├── src/
 │   ├── firewatch/              # Main Python package
 │   │   ├── __init__.py
 │   │   ├── config.py           # Settings: env vars + REGION_BBOXES
-│   │   ├── runner.py           # CLI: ingest / backfill / daily / process / panel / forecast / ...
+│   │   ├── heartbeat.py        # Worker heartbeat file + `python -m` healthcheck
+│   │   ├── runner.py           # CLI: ingest / backfill / daily / process / news / forecast / ...
+│   │   ├── db/
+│   │   │   └── migrations.py   # Versioned schema (schema_migrations), provinces table, SQL helpers
 │   │   ├── clients/            # External API clients (all outbound calls here)
 │   │   │   ├── __init__.py
 │   │   │   ├── firms.py        # NASA FIRMS API client
 │   │   │   ├── weather.py      # Open-Meteo hourly series, cached per (0.25° cell, date)
 │   │   │   ├── daily_weather.py # Open-Meteo daily archive + forecast for provinces
+│   │   │   ├── effis.py        # EFFIS burnt areas (labels)
+│   │   │   ├── news.py         # Google News RSS search (titles/links only), 429-aware
 │   │   │   └── geocode.py      # Nominatim reverse geocoding, cached per exact point
 │   │   ├── services/           # Business services
 │   │   │   ├── __init__.py
 │   │   │   ├── ingestion.py    # Kafka producer ingestion
 │   │   │   ├── processing.py   # Kafka consumer -> PostGIS writer
-│   │   │   ├── risk.py         # Risk scoring (Phase 2)
+│   │   │   ├── risk.py         # Detection score: logistic model evaluated with math
+│   │   │   ├── detection_model.json # Coefficients exported by ml/detection.py
+│   │   │   ├── news.py         # Fire episodes -> press matches (fire_news)
+│   │   │   ├── labels.py       # confirmed_fires import
 │   │   │   ├── provinces.py    # INE province catalogue and aliases
 │   │   │   ├── panel.py        # Province-day panel for the ML model
 │   │   │   └── forecast.py     # fire_predictions table + idempotent upsert
@@ -44,6 +52,8 @@ firewatch/
 │   │   │   ├── features.py     # Lagged weather, seasonality, leakage guards
 │   │   │   ├── metrics.py      # PR-AUC, Brier, ECE, precision@k, lift
 │   │   │   ├── forecast.py     # Inference frame, artifact guard, raw/calibrated scores
+│   │   │   ├── fwi.py          # Canadian FWI codes (Van Wagner 1987)
+│   │   │   ├── detection.py    # Fits/exports the detection score (EFFIS labels)
 │   │   │   └── train.py        # Temporal split, climatology/logistic/HGB
 │   │   ├── api/                # FastAPI application
 │   │   │   ├── __init__.py
@@ -53,7 +63,13 @@ firewatch/
 │   │   │   ├── db.py           # connection(): timeouts, 503 on outage, always closes
 │   │   │   ├── schemas.py      # Pydantic response models
 │   │   │   ├── main.py         # FastAPI app, security headers/CSP, /static guard, /public
-│   │   │   └── endpoints.py    # API endpoints (+ /meta, automation ingest)
+│   │   │   └── routes/         # Read-only API, one router per domain
+│   │   │       ├── common.py   # READER_GUARDS, filters, shared columns
+│   │   │       ├── meta.py     # /meta, /status
+│   │   │       ├── events.py   # /fire/events, /events.csv, /dates, /stats
+│   │   │       ├── news.py     # /fire/news
+│   │   │       ├── forecast.py # /fire/forecast
+│   │   │       └── statistics.py # /fire/provinces, locality/province stats
 │   │   ├── public/             # The ONLY unauthenticated assets: login.js, fonts, favicon, 404.html
 │   │   ├── static/             # Dashboard assets (session-guarded)
 │   │   │   ├── index.html
@@ -84,6 +100,10 @@ firewatch/
 │   │       ├── test_ml_forecast.py
 │   │       ├── test_ml_metrics.py
 │   │       ├── test_ml_train.py
+│   │       ├── test_ml_fwi.py    # FWI codes against Van Wagner's reference table
+│   │       ├── test_news.py      # RSS parsing and press matching rules
+│   │       ├── test_heartbeat.py
+│   │       ├── test_db_integration.py # -m integration, needs FIREWATCH_TEST_DSN
 │   │       ├── test_panel.py
 │   │       ├── test_processing.py
 │   │       ├── test_provinces.py
@@ -123,11 +143,12 @@ the country allowlist.
 - `docker compose build api` - Rebuild one tier only (target: api/processing/forecast/acquisition)
 - `docker compose logs -f refresh` - Watch the FIRMS refresh loop
 - `docker compose logs -f forecast` - Watch the 3 h forecast worker
-- `docker compose ps` - Confirm the six services are up (only `api`, `postgres` and `kafka` expose a healthcheck)
+- `docker compose ps` - Confirm the seven services are up and healthy (workers report a heartbeat)
 - `docker compose --profile production up -d --build` - Same plus `caddy` (HTTPS) and `backup` (daily pg_dump to ./backups)
 - `docker compose --profile production run --rm --no-deps backup once` - One backup now
 - `pip install -e .` or `pip install -r requirements-dev.txt` - Local dev setup
-- `python -m pytest` - Run tests (286 tests, no live services required)
+- `python -m pytest` - Run tests (no live services required)
+- `FIREWATCH_TEST_DSN=postgresql://u:p@localhost:5432/postgres python -m pytest -m integration` - Migrations and spatial SQL against a real PostGIS
 - `python -m ruff check src` - Static checks
 - `python -m firewatch.runner ingest` - One-shot FIRMS fetch -> Kafka
 - `python -m firewatch.runner backfill --start-date D --end-date D` - Historical load (one request per day)
@@ -136,7 +157,10 @@ the country allowlist.
 - `python -m firewatch.runner geocode-backfill --limit N` - Fill in missing localities (rate-limited)
 - `python -m firewatch.runner enrich-detections --start-date D --end-date D [--source P]` - Fill hour/FRP/confidence/day-night/satellite of stored rows (UPDATE only, no Kafka/Nominatim)
 - `python -m firewatch.runner purge-out-of-scope [--dry-run]` - Delete stored points whose geocoded country is outside `FIREWATCH_COUNTRY_CODES` (idempotent)
-- `python -m firewatch.runner normalize-provinces [--dry-run]` - Rename stored `locality.province` to the INE catalogue name (no network, idempotent)
+- `python -m firewatch.runner migrate` - Apply pending schema migrations (every worker also runs them at start)
+- `python -m firewatch.runner rescore` - Recompute cluster/persistence context and the detection score for every date
+- `python -m firewatch.runner news --start-date D --end-date D` - Cross-check fire episodes with press (Google News RSS); without dates, the last 7 days
+- `python -m firewatch.ml.detection` - Refit the detection score and write `services/detection_model.json` + `reports/detection_score.md` (needs Postgres)
 - `python -m firewatch.runner labels --min-area-ha 1` - Import EFFIS confirmed fires (needs `psycopg2`)
 - `python -m firewatch.runner map-provinces` - Fill `confirmed_fires.province_code` from the INE catalogue
 - `python -m firewatch.runner panel --start-date D --end-date D --min-area-ha 10 --output data/panel_province_day.csv` - Build the province-day panel (needs Postgres)
@@ -210,9 +234,9 @@ the country allowlist.
   fails, it proceeds: that check must not block a working ingest.
 - **Open-Meteo's forecast API only keeps ~30 days.** `WeatherClient` uses the
   ERA5 archive for older dates and retries the archive when the forecast returns
-  a 200 with 24 nulls. This is not cosmetic: without it the score silently falls
-  back to brightness alone, and a summer backfill looks successful while its
-  risk values are not comparable to the rest. `test_clients` pins both paths.
+  a 200 with 24 nulls. The weather is shown as context next to each detection
+  (it does not enter the score); without the archive a summer backfill looks
+  successful while every row shows "N/D". `test_clients` pins both paths.
 - **`max_poll_records` must fit inside `max_poll_interval_ms`.** Geocoding costs
   ~1.1 s per record, so the old 500-record batch took ~9 min and Kafka evicted
   the consumer mid-batch; a large backfill would rebalance and reprocess. 25
@@ -226,7 +250,7 @@ the country allowlist.
   Do not re-enable auto-commit: it can acknowledge messages that never reached
   Postgres.
 - **The processor must reconnect after a PostgreSQL restart.** `_reconnect_database`
-  retries with 1 s, 2 s and 5 s backoff, recreates the schema with `_ensure_table`
+  retries with 1 s, 2 s and 5 s backoff, runs `migrate` on the new connection
   and retries the same Kafka message. If all attempts fail, `DatabaseUnavailable`
   propagates so Compose restarts the processor; do not swallow it and continue.
 - **Adding an import can break a container, not just the code.**
@@ -234,11 +258,11 @@ the country allowlist.
   `services/` means only the tiers that reach it get the package. The image
   still builds; it dies at startup instead. `test_tiers.py` walks the real
   import graph and names the file to fix. Run it after touching imports.
-- **The tiers share more dependencies than the structure suggests.** All four
-  need `httpx` and `kafka-python`: `services/processing.py` reaches
-  `clients/weather.py` via the risk scorer, `api/endpoints.py` reaches
-  `services/ingestion.py`, and `runner.py` imports `services.processing` at
-  module level. Only the web stack, `psycopg2` and the ML stack are separable.
+- **The worker tiers share more dependencies than the structure suggests.**
+  acquisition, processing and forecast all need `httpx` and `kafka-python`:
+  `runner.py` imports `services.processing` at module level, which reaches
+  `clients/weather.py`. The api tier needs neither since it stopped launching
+  ingests; `test_tiers.py` keeps it that way.
 - **A missing `build.target` in compose fails silently.** The Dockerfile's last
   stage becomes the default image, so a typo builds the wrong tier without
   error. `test_tiers.py::test_compose_build_targets_are_explicit` guards it.
@@ -268,16 +292,24 @@ the country allowlist.
   Alicante`. `_parse` takes the first of province > state_district > county >
   state that `first_known_province` recognises, stores the canonical
   `PROVINCES` name and `province_code`. Without it the statistics showed 60
-  "provinces". Rows written before this need `runner normalize-provinces`.
-- **The dashboard has no manual ingest UI.** `POST /api/v1/fire/ingest` remains
-  for automation, but the "Nueva Ingesta" button, modal and submit handler were
-  removed deliberately. Do not reintroduce a browser path that launches FIRMS
-  ingests; ingest is the `refresh` service or the CLI.
+  "provinces". `fire_events.province_code` is a foreign key to `provinces`,
+  filled by `firewatch_province_for(lat, lon, hint)`: a valid Nominatim code
+  wins, then the polygon that contains the point, then the nearest province
+  within 5 km (coastal pixels), else NULL. Statistics group by that column.
+- **The API is read-only.** `POST /api/v1/fire/ingest` and the dashboard's
+  manual ingest were removed: ingest is the `refresh` service or the CLI.
+  `test_the_api_has_no_write_route_besides_authentication` fails if a write
+  route reappears.
+- **The schema is versioned.** `db/migrations.py` holds every change as a
+  numbered migration recorded in `schema_migrations`, applied under
+  `pg_advisory_lock` in one transaction each, by every worker and the API at
+  start. Never edit an applied migration; add a new one. v1-v3 adopt the 1.1
+  tables as they existed, so a production database upgrades in place.
 - **FIRMS serves one day per request.** No date ranges. `backfill` iterates
   day by day; this is inherent to the API, not a bug.
 - **FIRMS reissues recent days** as the product matures. `runner daily`
   deliberately re-fetches the trailing window; the upsert is idempotent so
-  this only refreshes risk values.
+  this only refreshes details and the detection context.
 - **Cache the hourly weather series by `(cell, date)`.** A backfill is thousands
   of records; one Open-Meteo request per record would hammer a free public API.
   The date is part of the key: a fire from 7 October must not be scored with the
@@ -345,9 +377,7 @@ the country allowlist.
   never holds the key. `require_api_key` guards `POST /auth/login`;
   `require_reader` guards every `/api/v1/fire/*` route, `/meta` and `/status`
   (401; a session, or nothing with `PUBLIC_ACCESS`);
-  `require_page_reader` guards the HTML pages and answers 303 to `/login`;
-  `require_session_or_api_key` guards `POST /api/v1/fire/ingest` so automation
-  can call it with `X-API-Key`.
+  `require_page_reader` guards the HTML pages and answers 303 to `/login`.
 - **Logout revokes the token server-side, in memory.** Sessions carry a `jti`;
   `revoke_session` stores it until the token would expire anyway. The store is
   per process: an API restart forgets revocations (tokens still expire after
@@ -388,7 +418,7 @@ the country allowlist.
 - **`PUBLIC_ACCESS=true` is the only way to open the site, and it opens reads
   only.** It is checked at request time by `require_reader` (API),
   `require_page_reader` (pages) and the `/static` middleware; nothing is moved to
-  `public/`. Ingest keeps `require_session_or_api_key`, `/login` redirects to the
+  `public/`. `/login` redirects to the
   dashboard, `/robots.txt` allows indexing (minus `/api/`, `/auth/`, `/login`)
   and `/sitemap.xml` exists only with `SITE_URL`. The default stays private: do
   not flip it in code or tests outside a fixture.
@@ -429,12 +459,12 @@ the country allowlist.
   Report both and pick per use case; do not silently replace the ranking score
   with the calibrated one. `runner forecast` stores both in `fire_predictions`:
   `probability` is the raw score, `probability_calibrated` the isotonic one.
-- **`runner forecast` needs 35 days of history, not 14.** `days_since_rain`
-  saturates at 30 in training; with a shorter window the target day gets a
-  truncated dry spell and the model sees a different feature distribution.
-  `build_forecast_frame` rejects fewer than 31 days, and the CLI defaults to 35.
-  Do not lower `--history-days` to "make it faster": it is one archive request
-  per province regardless of the range.
+- **`runner forecast` needs history from 1 January of the target year.** The
+  FWI codes (`ml/fwi.py`) restart every 1 January in training, so inference
+  must run them over the same span; `history_start` returns the earlier of
+  1 January and `--history-days` (35, because `days_since_rain` saturates at
+  30) and `_check_history` rejects anything shorter. It is still one archive
+  request per province regardless of the range.
 - **The target day is always requested from the forecast API, never ERA5.**
   `DailyWeatherClient.fetch_forecast` exists for exactly this. `fetch_daily`
   may fall back to the forecast for the recent history tail, but mixing the
@@ -474,7 +504,7 @@ the country allowlist.
   private mode, Esri sees tile requests). It must stay linked from every page
   shell (`index.html`, `stats.html`, `forecast.html`) and behind
   `require_page_reader`, like the other pages. The page is the place to update API names, licences and the short
-  explanations of the heuristic risk score and the ML forecast; do not duplicate
+  explanations of the detection score, the news cross-check and the ML forecast; do not duplicate
   those claims in the dashboard.
 - **`GET /api/v1/status` is the health of the data, not of the process.**
   `/health` only says uvicorn answers. `/status` reports `degraded` when no row
@@ -482,12 +512,12 @@ the country allowlist.
   the latest forecast target is in the past, with Spanish `issues` that the
   top-bar badge and `/sources` show. It only reads `fire_predictions` after
   `to_regclass` confirms the table exists.
-- **FIRMS detection details are stored, not used by the score.** `acq_time`
-  (HHMM int), `frp`, `confidence` (low/nominal/high; VIIRS letters, MODIS
-  percent 30/80), `daynight` and `satellite` are columns added by
-  `_ensure_table`; the upsert uses `COALESCE` so a reissue without them cannot
-  blank them. The API also runs `_ensure_table` at startup (lifespan) so a new
-  API image never queries columns the processor has not created yet. Rows stored
+- **FIRMS detection details are stored; FRP and day/night feed the score.**
+  `acq_time` (HHMM int), `frp`, `confidence` (low/nominal/high; VIIRS letters,
+  MODIS percent 30/80), `daynight` and `satellite` are columns of
+  `fire_events`; the upsert uses `COALESCE` so a reissue without them cannot
+  blank them. The API also runs `migrate` at startup (lifespan) so a new API
+  image never queries columns the processor has not created yet. Rows stored
   before these columns exist are filled with `runner enrich-detections`, which
   must use the product that produced them: NOAA-20 from 2026-11-03, SNPP NRT for
   Jul-Nov 2 (NOAA-21 for Jul 11-16), SNPP SP for June. NRT keeps ~4 months, so
@@ -534,3 +564,46 @@ the country allowlist.
   Re-run `python -m firewatch.ml.train` after changing `features.py` or the HGB
   parameters; the Markdown is generated, not hand-edited. Check the validation
   PR-AUC before looking at 2026, or you will tune on the test year.
+- **The detection score is a fitted model, not a formula.** `risk_score` is the
+  probability that a detection belongs to an EFFIS-confirmed fire of 10 ha or
+  more: a logistic regression on log FRP, log cluster size (same day, 2 km),
+  log persistence (distinct days within 500 m in the previous 60, capped at 20)
+  and night. `python -m firewatch.ml.detection` fits it on the stored 2026 data,
+  checks the exported formula against scikit-learn and writes
+  `services/detection_model.json`; the processor evaluates it with `math`, so
+  no worker needs scikit-learn. Weather and fuel moisture were dropped after the
+  ablation (ROC 0.833 vs 0.832). It is calibrated June-September and
+  overestimates in autumn; `reports/detection_score.md` has the numbers.
+- **The cluster and persistence context changes after the fact.** A detection
+  stored at 03:00 is alone until the afternoon pass adds its neighbours, so the
+  processor recomputes the context (and the score) of every date it touched
+  with `refresh_detection_context`. After refitting the model, run
+  `runner rescore`; a second run changes 0 rows.
+- **News are matched per episode, never per detection.** An episode is a
+  municipality with detections on consecutive days, excluding persistent
+  sources; only episodes with score ≥ 0.25 or ≥ 3 detections are searched.
+  A headline is linked only if it talks about real fire (fireworks, prevention
+  plans and domestic fires are rejected; industrial fires are kept because the
+  satellite sees them), names the municipality as the place of the event (not
+  "Lousame (A Coruña)", not "un pueblo de Badajoz") and comes from a Spanish
+  outlet. Big episodes with no local news fall back to provincial headlines,
+  stored as `match_level = 'province'` and shown as context. A news link never
+  confirms a fire; keep that wording in the UI.
+- **Google News rate-limits bursts.** At one search every 3 s it answered 429
+  after ~200 searches. The client waits 6 s between searches, honours
+  `Retry-After`, and raises `RateLimited`, which stops the cycle instead of
+  failing every remaining episode. `news_searches` records what was searched,
+  so the next run resumes: a past episode is searched once, one from the last
+  7 days again after 6 h. Only place names and fire keywords leave the server.
+- **News links go through Google.** The RSS links are `news.google.com`
+  redirects; EU visitors may see Google's cookie consent once before reaching
+  the outlet. The server cannot resolve the outlet URL without an undocumented
+  API and a consent cookie, so it does not try. `/sources` says so.
+- **Workers report health with a heartbeat file, not HTTP.** Each completed
+  cycle (each poll for the processor, each successful forecast) touches
+  `FIREWATCH_HEARTBEAT`; `python -m firewatch.heartbeat --interval-minutes N`
+  is the Compose healthcheck and tolerates 2N + 15 minutes. Compose does not
+  restart an unhealthy container by itself: the status is for `docker compose
+  ps` and monitoring.
+- **Kafka messages are keyed by the natural key** (`acq_date|lat|lon`), so the
+  reissues of one detection keep their order even with several partitions.

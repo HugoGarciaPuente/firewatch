@@ -23,8 +23,11 @@ TARGET = date(2026, 10, 29)
 def _weather_rows(
     codes=("01", "02"),
     target: date = TARGET,
-    history_days: int = 35,
+    history_days: int | None = None,
 ):
+    # Por defecto, desde el 1 de enero: los códigos FWI se reinician ese día.
+    if history_days is None:
+        history_days = (target - date(target.year, 1, 1)).days
     rows = []
     start = target - timedelta(days=history_days)
     for code in codes:
@@ -72,6 +75,50 @@ def test_build_forecast_frame_rejects_a_gap_in_the_history():
 
     with pytest.raises(ForecastError, match="gap"):
         build_forecast_frame(rows, TARGET, province_codes=("01",))
+
+
+def test_build_forecast_frame_rejects_history_that_starts_after_1_january():
+    """Con 35 días el DC arrancaría de cero en octubre: otro valor que el del entrenamiento."""
+    with pytest.raises(ForecastError, match="FWI codes restart"):
+        build_forecast_frame(
+            _weather_rows(("01",), history_days=35), TARGET, province_codes=("01",)
+        )
+
+
+def test_inference_fwi_matches_the_training_series():
+    """Sin desfase entre entrenamiento e inferencia: la serie de varios años y la
+    de inferencia (desde el 1 de enero) dan el mismo FWI el día objetivo."""
+    import pandas as pd
+
+    from firewatch.ml.features import add_features
+    from firewatch.ml.fwi import FWI_COLUMNS
+
+    rng = np.random.default_rng(7)
+    start = date(2024, 1, 1)
+    days = (TARGET - start).days + 1
+    rows = [
+        {
+            "province_code": "01",
+            "day": (start + timedelta(days=i)).isoformat(),
+            "tmax_c": float(rng.uniform(5, 38)),
+            "tmin_c": 5.0,
+            "rh_min": float(rng.uniform(10, 90)),
+            "wind_max_kmh": float(rng.uniform(0, 40)),
+            "precip_mm": float(rng.choice([0, 0, 0, 3, 15])),
+        }
+        for i in range(days)
+    ]
+    training = add_features(
+        pd.DataFrame(rows).assign(day=lambda f: pd.to_datetime(f["day"]), latitude=0.0, longitude=0.0)
+    )
+    expected = training.loc[training["day"] == pd.Timestamp(TARGET), list(FWI_COLUMNS)].iloc[0]
+
+    season = [row for row in rows if row["day"] >= "2026-01-01"]
+    inferred = build_forecast_frame(season, TARGET, province_codes=("01",)).iloc[0]
+
+    for column in FWI_COLUMNS:
+        assert inferred[column] == pytest.approx(expected[column])
+    assert expected["dc"] > 50  # lejos del valor de arranque (15): hay memoria que conservar
 
 
 def test_build_forecast_frame_rejects_a_truncated_dry_spell():

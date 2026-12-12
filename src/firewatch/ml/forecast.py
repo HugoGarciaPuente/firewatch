@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, Iterable, List, Sequence
 
@@ -223,6 +223,13 @@ def _check_history(
                 f"at least {MIN_HISTORY_DAYS} are required"
             )
 
+        season_start = pd.Timestamp(year=target.year, month=1, day=1)
+        if first > season_start:
+            raise ForecastError(
+                f"Province {code} history starts on {first.date()}; the FWI codes "
+                f"restart on {season_start.date()} and need every day since then"
+            )
+
         expected = pd.date_range(first, target_ts, freq="D").to_numpy()
         actual = days.to_numpy()
         if len(actual) != len(expected) or not np.array_equal(actual, expected):
@@ -230,6 +237,16 @@ def _check_history(
                 f"Province {code} has a gap in its weather history; "
                 "lag features would span more than one day"
             )
+
+
+def history_start(target: date, history_days: int) -> date:
+    """Primer día de historia que necesita la inferencia para ``target``.
+
+    El mayor de los dos requisitos: ``history_days`` para los lags y
+    ``days_since_rain``, y el 1 de enero del año objetivo para los códigos FWI,
+    que se reinician ese día en el entrenamiento.
+    """
+    return min(target - timedelta(days=history_days), date(target.year, 1, 1))
 
 
 def _as_date(value: date | str) -> date:

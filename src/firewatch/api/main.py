@@ -14,7 +14,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from firewatch.api import db
 from firewatch.api.auth import SESSION_COOKIE, require_page_reader, verify_session
 from firewatch.api.auth_routes import router as auth_router
-from firewatch.api.endpoints import automation_router, meta_router, router
+from firewatch.api.routes import ROUTERS
 from firewatch.config import settings, tile_host_source
 
 logger = logging.getLogger(__name__)
@@ -57,14 +57,15 @@ PUBLIC_DIR = PACKAGE_DIR / "public"
 
 def _migrate_schema() -> None:
     """
-    Aplica la migración idempotente de ``fire_events`` al arrancar la API.
+    Aplica las migraciones pendientes al arrancar la API.
 
-    El procesador la aplica también, pero si la API arranca antes que él tras
-    una actualización, /events pediría columnas que aún no existen y daría 500.
+    El procesador y el pronóstico también lo hacen (un bloqueo consultivo los
+    serializa): si la API arrancara antes que ellos tras una actualización,
+    /events pediría columnas que aún no existen y daría 500.
     Si PostgreSQL no responde, se registra y se sigue: la API debe arrancar
     igualmente y responder 503 hasta que la base vuelva.
     """
-    from firewatch.services.processing import _ensure_table
+    from firewatch.db import migrate
 
     try:
         conn = psycopg2.connect(settings.POSTGRES_DSN, connect_timeout=5)
@@ -72,7 +73,7 @@ def _migrate_schema() -> None:
         logger.warning("Schema migration skipped, database unavailable: %s", exc)
         return
     try:
-        _ensure_table(conn)
+        migrate(conn)
     except psycopg2.Error as exc:
         logger.warning("Schema migration failed: %s", exc)
     finally:
@@ -107,9 +108,8 @@ riesgo meteorológico por foco y pronóstico provincial a 24 h.
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 app.include_router(auth_router)
-app.include_router(meta_router, prefix="/api/v1")
-app.include_router(router, prefix="/api/v1")
-app.include_router(automation_router, prefix="/api/v1")
+for api_router in ROUTERS:
+    app.include_router(api_router, prefix="/api/v1")
 
 if STATIC_DIR.exists():
     # El montaje estático sirve la estructura del dashboard, por lo que debe situarse tras

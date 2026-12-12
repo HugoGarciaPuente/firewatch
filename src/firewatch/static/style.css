@@ -520,6 +520,12 @@ button {
 .swatch.lvl-high { background: var(--risk-high); }
 .swatch.lvl-extreme { background: var(--risk-extreme); }
 
+/* Foco con noticias que nombran su municipio: aro claro, como en el mapa. */
+.swatch.swatch-news {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px #f3ede0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Disposición mapa + carril lateral (dashboard y pronóstico)          */
 /* ------------------------------------------------------------------ */
@@ -1036,6 +1042,88 @@ button {
   margin-top: 16px;
 }
 
+.inspector-caption {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.inspector-flag {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--risk-moderate);
+  background: color-mix(in srgb, var(--risk-moderate) 10%, transparent);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.facts-title small {
+  font-weight: 400;
+}
+
+.news-list {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.news-list li,
+.popup-news {
+  line-height: 1.35;
+}
+
+.news-list a,
+.popup-news a {
+  display: block;
+  color: var(--accent-strong);
+  font-size: 13px;
+  text-decoration: none;
+}
+
+.news-list a:hover,
+.popup-news a:hover,
+.news-list a:focus-visible,
+.popup-news a:focus-visible {
+  text-decoration: underline;
+}
+
+.news-list a::after,
+.popup-news a::after {
+  content: ' ↗';
+  color: var(--text-faint);
+}
+
+.news-meta {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+.news-note {
+  margin: 8px 0 0;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.field-inline .check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.field-inline .check input {
+  accent-color: var(--accent);
+}
+
 .inspector-note {
   min-height: 1.2em;
   margin-top: 8px;
@@ -1164,6 +1252,39 @@ button {
 .fw-cluster.lvl-moderate { border-color: var(--risk-moderate); }
 .fw-cluster.lvl-high { border-color: var(--risk-high); }
 .fw-cluster.lvl-extreme { border-color: var(--risk-extreme); }
+
+/* Algún foco del grupo tiene noticias: punto claro en el borde. */
+.fw-cluster.has-news {
+  position: relative;
+}
+
+.fw-cluster.has-news::after {
+  content: '';
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  background: #f3ede0;
+}
+
+.popup-news {
+  display: grid;
+  gap: 2px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.popup-news-label {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
 
 .leaflet-tooltip.forecast-tooltip {
   padding: 8px 10px;

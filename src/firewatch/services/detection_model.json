@@ -1,0 +1,32 @@
+{
+  "version": "logit-20261211",
+  "trained_at": "2026-12-11T19:03:41+00:00",
+  "label": "EFFIS >= 10 ha, firedate-1..+14 d",
+  "train_period": "2026-06-03..2026-09-30",
+  "rows": 3629,
+  "intercept": -0.8257392046914481,
+  "coefficients": {
+    "log_frp": 0.786701062298501,
+    "log_cluster": 1.9409058844716764,
+    "log_persistent": -1.4210638623812077,
+    "night": 0.5767483432034353
+  },
+  "means": {
+    "log_frp": 1.7968222608649889,
+    "log_cluster": 1.658933864302141,
+    "log_persistent": 0.5692850200054027,
+    "night": 0.5232846514191237
+  },
+  "scales": {
+    "log_frp": 1.1490585279935353,
+    "log_cluster": 1.2799435006055677,
+    "log_persistent": 1.0282820451728805,
+    "night": 0.49945753073538685
+  },
+  "impute": {
+    "frp": 3.7,
+    "cluster_size": 1.0,
+    "persistent_days": 0.0,
+    "night": 0.5232846514191237
+  }
+}
