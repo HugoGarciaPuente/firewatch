@@ -204,6 +204,27 @@ def test_requirements_aggregate_is_a_superset():
     )
 
 
+def test_package_metadata_pins_match_the_tier_files():
+    """pyproject.toml must pin exactly what the runtime tier files pin.
+
+    Dependabot bumps requirements/*.txt only; a host `pip install -e .` would
+    otherwise keep running the old versions while the images run the new ones.
+    """
+    import tomllib
+
+    def pin(name: str, spec: str) -> tuple[str, str]:
+        return name.split("[")[0].strip().lower(), spec.split(";")[0].strip()
+
+    project = tomllib.loads((PACKAGE_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = dict(pin(*dep.split("==", 1)) for dep in project["project"]["dependencies"])
+    runtime = _tier_requirements_file(PACKAGE_ROOT / "requirements.txt")
+    expected = dict(pin(name, spec) for name, spec in runtime.items())
+    assert declared == expected, (
+        f"pyproject.toml dependencies {sorted(declared.items())} differ from "
+        f"requirements.txt {sorted(expected.items())}"
+    )
+
+
 def _tier_requirements_file(path: Path) -> dict[str, str]:
     """Resolve a requirements file located anywhere in the tree."""
     resolved: dict[str, str] = {}
@@ -314,10 +335,17 @@ def test_each_tier_has_a_distinct_image_tag():
     Two services of the same tier (processor and news) may share its image.
     """
     compose = (PACKAGE_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    pairs = set(re.findall(r"^\s+target:\s*(\w+)\s*\n\s+image:\s*firewatch:(\S+)", compose, re.M))
+    pairs = set(
+        re.findall(
+            r"^\s+target:\s*(\w+)\s*\n"
+            r"\s+image:\s*\$\{FIREWATCH_IMAGE:-firewatch\}:\$\{FIREWATCH_VERSION:-local\}-(\S+)",
+            compose,
+            re.M,
+        )
+    )
     targets = {target for target, _ in pairs}
     tags = {tag for _, tag in pairs}
     assert targets == set(TIERS)
     assert len(pairs) == len(targets) == len(tags), (
-        f"each tier needs exactly one firewatch:* tag, found {sorted(pairs)}"
+        f"each tier needs exactly one <version>-<tier> tag, found {sorted(pairs)}"
     )

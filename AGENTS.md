@@ -4,9 +4,11 @@
 
 ```
 firewatch/
-├── .github/workflows/ci.yml   # ruff + pytest + build of the 4 image targets
+├── .github/workflows/ci.yml   # ruff + pytest + PostGIS integration + 4 image builds; vX.Y.Z tags push to GHCR
+├── .github/dependabot.yml     # Weekly pip/docker/actions bumps
 ├── Dockerfile                 # One Dockerfile, 4 targets: acquisition/processing/forecast/api
-├── deploy/                    # Caddyfile (HTTPS proxy) + backup.sh (pg_dump loop), profile "production"
+├── deploy/                    # Server kit: README (guide), server-setup/init-env/deploy/restore/offsite-backup.sh,
+│                              # Caddyfile (HTTPS proxy) + backup.sh (pg_dump loop) for profile "production"
 ├── .dockerignore              # Keeps .env and tests out of the image
 ├── docker-compose.yml          # 7 services; each app service names its build target
 ├── .env.example                # Environment variables template
@@ -146,6 +148,9 @@ the country allowlist.
 - `docker compose ps` - Confirm the seven services are up and healthy (workers report a heartbeat)
 - `docker compose --profile production up -d --build` - Same plus `caddy` (HTTPS) and `backup` (daily pg_dump to ./backups)
 - `docker compose --profile production run --rm --no-deps backup once` - One backup now
+- `sh deploy/init-env.sh --domain D [--public] [--image ghcr.io/hugogarciapuente/firewatch]` - Production `.env` with random secrets (refuses to overwrite)
+- `sh deploy/deploy.sh [vX.Y.Z]` - Start/update the production stack on a server (pull or build, wait for the API); a tag also rolls back
+- `sh deploy/restore.sh backups/firewatch-*.dump` - Replace the database with a dump, migrate it and restart everything
 - `pip install -e .` or `pip install -r requirements-dev.txt` - Local dev setup
 - `python -m pytest` - Run tests (no live services required)
 - `FIREWATCH_TEST_DSN=postgresql://u:p@localhost:5432/postgres python -m pytest -m integration` - Migrations and spatial SQL against a real PostGIS
@@ -599,6 +604,35 @@ the country allowlist.
   redirects; EU visitors may see Google's cookie consent once before reaching
   the outlet. The server cannot resolve the outlet URL without an undocumented
   API and a consent cookie, so it does not try. `/sources` says so.
+- **Images are tagged `<version>-<tier>`, not `firewatch:<tier>`.** Compose
+  names them `${FIREWATCH_IMAGE:-firewatch}:${FIREWATCH_VERSION:-local}-<tier>`:
+  locally `firewatch:local-api`, on a server `ghcr.io/<owner>/firewatch:1.3.0-api`.
+  CI pushes to GHCR only for a `vX.Y.Z` tag and fails if it differs from
+  `pyproject.toml`. GHCR packages start private: make the package public or
+  `docker login ghcr.io` on the server. Images are amd64 only.
+- **Kafka runs with a 256 MB heap and a persistent log.** The image default is
+  1 GB of heap for a topic that receives a few hundred messages a day.
+  `KAFKA_LOG_DIRS` points to the `kafka_data` volume (retention 72 h, the same
+  window `refresh` re-fetches), so an unconsumed message survives recreating
+  the container. Before 1.3 the log lived in the container's `/tmp`.
+- **`mem_limit` values are measured, not guessed.** Idle stack ~0.7 GB; the
+  peak is the forecast cycle (~550 MB, limit 768 MB). If a change makes a
+  worker heavier, re-measure with `docker stats` and the cgroup
+  `memory.peak` before raising a limit; an OOM kill shows as exit 137.
+- **`pyproject.toml` must pin what `requirements.txt` pins.** Dependabot only
+  bumps `requirements/*.txt`; `test_package_metadata_pins_match_the_tier_files`
+  fails until the same bump is mirrored in `pyproject.toml`.
+- **uvicorn is installed without `[standard]`.** Only `uvloop` (not on Windows)
+  and `httptools` are added; watchfiles, websockets and PyYAML were never used
+  in production.
+- **`deploy/init-env.sh` never overwrites `.env`.** A new `POSTGRES_PASSWORD`
+  does not apply to an existing volume (Postgres only reads it on first init),
+  so regenerating `.env` locks every service out of the database. `--force` is
+  for an empty server only.
+- **`deploy/restore.sh` recreates the database from `template0`.** A
+  `pg_restore --clean` over the PostGIS image's database fails on the
+  extensions it pre-creates. The dump brings its own `CREATE EXTENSION`; the
+  migrations then upgrade an older dump in place.
 - **Workers report health with a heartbeat file, not HTTP.** Each completed
   cycle (each poll for the processor, each successful forecast) touches
   `FIREWATCH_HEARTBEAT`; `python -m firewatch.heartbeat --interval-minutes N`

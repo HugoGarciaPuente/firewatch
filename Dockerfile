@@ -17,6 +17,14 @@
 # --- Base compartida: SO, Python, usuario sin privilegios (non-root) ----
 FROM python:3.14-slim AS base
 
+# Versión de la release (la pasa CI al publicar en GHCR). Solo etiqueta la
+# imagen; la versión que muestra la app sale de pyproject.toml.
+ARG FIREWATCH_VERSION=local
+LABEL org.opencontainers.image.title="FireWatch" \
+      org.opencontainers.image.description="Detección y pronóstico de incendios forestales en España" \
+      org.opencontainers.image.source="https://github.com/HugoGarciaPuente/firewatch" \
+      org.opencontainers.image.version="${FIREWATCH_VERSION}"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -44,7 +52,9 @@ COPY requirements/base.txt requirements/acquisition.txt ./requirements/
 RUN pip install --no-cache-dir -r requirements/acquisition.txt
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir --no-deps -e .
+# Bytecode precompilado: el usuario sin privilegios no puede escribir .pyc en
+# /app, así que sin esto cada arranque recompilaría todo en memoria.
+RUN pip install --no-cache-dir --no-deps -e . && python -m compileall -q src
 
 USER firewatch
 CMD ["python", "-m", "firewatch.runner", "daily", "--days", "3", "--interval-minutes", "30"]
@@ -58,7 +68,9 @@ COPY requirements/base.txt requirements/processing.txt ./requirements/
 RUN pip install --no-cache-dir -r requirements/processing.txt
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir --no-deps -e .
+# Bytecode precompilado: el usuario sin privilegios no puede escribir .pyc en
+# /app, así que sin esto cada arranque recompilaría todo en memoria.
+RUN pip install --no-cache-dir --no-deps -e . && python -m compileall -q src
 
 USER firewatch
 CMD ["python", "-m", "firewatch.runner", "process"]
@@ -75,7 +87,9 @@ COPY requirements/base.txt requirements/processing.txt requirements/forecast.txt
 RUN pip install --no-cache-dir -r requirements/forecast.txt
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir --no-deps -e .
+# Bytecode precompilado: el usuario sin privilegios no puede escribir .pyc en
+# /app, así que sin esto cada arranque recompilaría todo en memoria.
+RUN pip install --no-cache-dir --no-deps -e . && python -m compileall -q src
 
 USER firewatch
 # 3 h: los modelos regionales de Open-Meteo se actualizan con esa cadencia.
@@ -91,7 +105,9 @@ COPY requirements/base.txt requirements/api.txt ./requirements/
 RUN pip install --no-cache-dir -r requirements/api.txt
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir --no-deps -e .
+# Bytecode precompilado: el usuario sin privilegios no puede escribir .pyc en
+# /app, así que sin esto cada arranque recompilaría todo en memoria.
+RUN pip install --no-cache-dir --no-deps -e . && python -m compileall -q src
 
 USER firewatch
 EXPOSE 8000
@@ -103,7 +119,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 # FORWARDED_ALLOW_IPS (por defecto 127.0.0.1). Detrás de un proxy inverso en
 # otra máquina o contenedor, defina esa variable con su IP; nunca use "*" si
 # el puerto 8000 es alcanzable directamente, o el límite de login se evade.
-CMD ["uvicorn", "firewatch.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
+# --no-server-header: no anunciar "Server: uvicorn" (ni su versión) a internet.
+CMD ["uvicorn", "firewatch.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--no-server-header"]
 
 # Sin HEALTHCHECK en acquisition, processing ni forecast deliberadamente: estas
 # imágenes no ejecutan servidor web, por lo que una sonda HTTP no aplicaría.

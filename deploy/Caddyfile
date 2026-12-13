@@ -11,6 +11,9 @@
 {$DOMAIN:localhost} {
 	encode zstd gzip
 
+	# Sin "Server: Caddy": no se anuncia qué software hay delante.
+	header -Server
+
 	reverse_proxy api:8000 {
 		# Caddy añade X-Forwarded-For/-Proto; uvicorn solo los acepta de la IP
 		# fija de este contenedor (FORWARDED_ALLOW_IPS), así que nadie puede

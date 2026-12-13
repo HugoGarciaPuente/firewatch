@@ -33,7 +33,6 @@ class Settings:
     NASA_FIRMS_BASE_URL: str = os.getenv(
         "NASA_FIRMS_BASE_URL", "https://firms.modaps.eosdis.nasa.gov/api"
     )
-    NASA_FIRMS_DATE: str = os.getenv("NASA_FIRMS_DATE", "")  # vacío = hoy
     # Secreto: registrarse en https://firms.modaps.eosdis.nasa.gov/api/area/
     NASA_FIRMS_API_KEY: str = os.getenv("NASA_FIRMS_API_KEY", "")
     # Producto de FIRMS. Cada uno cubre una ventana distinta: el NRT solo llega
@@ -142,7 +141,6 @@ class Settings:
     )
 
     # Aplicación
-    APP_NAME: str = os.getenv("APP_NAME", "firewatch")
     # Sale de los metadatos del paquete, no del entorno: un APP_VERSION olvidado
     # en un .env antiguo hacía que la API anunciara una versión que no era.
     APP_VERSION: str = _package_version()

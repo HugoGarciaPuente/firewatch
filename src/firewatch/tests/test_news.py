@@ -21,6 +21,10 @@ RSS = """<?xml version="1.0" encoding="UTF-8"?>
 </channel></rss>"""
 
 
+def relevant(item, place, start, end, level="municipality"):
+    return news.relevance(item, place, start, end, level) is not None
+
+
 def item(title, day=14, source_url="https://www.heraldo.es", snippet=""):
     return NewsItem(
         title=title,
@@ -80,7 +84,7 @@ def test_bilingual_names_match_either_form():
     ],
 )
 def test_fireworks_and_urban_fires_are_not_wildfire_news(title):
-    assert not news.relevant(item(title), "Gijón", *WINDOW)
+    assert not relevant(item(title), "Gijón", *WINDOW)
 
 
 @pytest.mark.parametrize(
@@ -91,32 +95,32 @@ def test_fireworks_and_urban_fires_are_not_wildfire_news(title):
     ],
 )
 def test_fireworks_warnings_and_prevention_plans_are_not_a_fire(title):
-    assert not news.relevant(item(title), "Badajoz", *WINDOW)
+    assert not relevant(item(title), "Badajoz", *WINDOW)
 
 
 def test_an_industrial_fire_is_kept_because_the_satellite_sees_it():
     title = "Estabilizado el incendio de una nave de palés en Lleida"
-    assert news.relevant(item(title), "Lleida", *WINDOW)
+    assert relevant(item(title), "Lleida", *WINDOW)
 
 
 def test_a_wildfire_story_is_kept_even_if_it_mentions_fireworks():
     title = "Critican los cohetes en La Palma del Condado durante el incendio forestal"
-    assert news.relevant(item(title), "La Palma del Condado", *WINDOW)
+    assert relevant(item(title), "La Palma del Condado", *WINDOW)
 
 
 def test_dates_outside_the_window_and_foreign_outlets_are_rejected():
     title = "Incendio forestal en Trujillo"
-    assert news.relevant(item(title), "Trujillo", *WINDOW)
-    assert not news.relevant(item(title, day=25), "Trujillo", *WINDOW)
-    assert not news.relevant(item(title, source_url="https://diario.com.pe"), "Trujillo", *WINDOW)
-    assert not news.relevant(item(title, source_url="https://www.instagram.com"), "Trujillo", *WINDOW)
+    assert relevant(item(title), "Trujillo", *WINDOW)
+    assert not relevant(item(title, day=25), "Trujillo", *WINDOW)
+    assert not relevant(item(title, source_url="https://diario.com.pe"), "Trujillo", *WINDOW)
+    assert not relevant(item(title, source_url="https://www.instagram.com"), "Trujillo", *WINDOW)
 
 
 def test_provincial_matches_need_a_concrete_fire_not_prevention():
     concrete = item("Desalojados dos pueblos por un incendio forestal en Huelva")
     generic = item("Huelva presenta su plan de prevención de incendios forestales")
-    assert news.relevant(concrete, "Huelva", *WINDOW, level="province")
-    assert not news.relevant(generic, "Huelva", *WINDOW, level="province")
+    assert relevant(concrete, "Huelva", *WINDOW, level="province")
+    assert not relevant(generic, "Huelva", *WINDOW, level="province")
 
 
 def test_best_matches_prefers_the_place_in_the_title_and_drops_repeated_headlines():

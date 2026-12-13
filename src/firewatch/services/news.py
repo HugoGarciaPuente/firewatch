@@ -209,12 +209,6 @@ def relevance(
     return 2.0 * mentions(item.title, place, strict) + min(wildland, 3)
 
 
-def relevant(
-    item: NewsItem, place: str, start: date, end: date, level: str = "municipality"
-) -> bool:
-    return relevance(item, place, start, end, level) is not None
-
-
 def best_matches(
     items: Iterable[NewsItem],
     place: str,

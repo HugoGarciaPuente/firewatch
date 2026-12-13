@@ -1,0 +1,21 @@
+# Weekly dependency bumps as pull requests. Every requirement is pinned, so a
+# bump only lands after CI (ruff, pytest, PostGIS integration, image builds)
+# passes on the PR. Python bumps must be mirrored by hand in pyproject.toml:
+# test_tiers.py fails if the tier files and the package metadata disagree.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /requirements
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

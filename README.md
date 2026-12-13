@@ -329,6 +329,8 @@ Cada prueba crea y borra su propia base. GitHub Actions (`.github/workflows/ci.y
 
 ## Despliegue en producción
 
+**Guía paso a paso: [`deploy/README.md`](deploy/README.md)** (tamaño de máquina medido, Google Cloud o VPS, dominio, imágenes de GHCR, migración de datos, copias externas, actualización y vuelta atrás). Lo que sigue resume qué hace el perfil de producción.
+
 La pila está pensada para una sola máquina con Docker. La API solo escucha en loopback (`127.0.0.1:${API_PORT}`); el perfil `production` de Compose añade lo que falta para publicarla:
 
 - **caddy**: proxy HTTPS con certificado de Let's Encrypt automático para `DOMAIN` (puertos 80 y 443). Tiene la IP fija `172.31.250.10` en la red `edge`, que solo comparte con la API.
@@ -343,7 +345,8 @@ La pila está pensada para una sola máquina con Docker. La API solo escucha en 
    - `PUBLIC_ACCESS=true` si el mapa debe ser una web abierta (sin login); déjalo en `false` para un despliegue interno con clave. En modo público, `/robots.txt` permite indexar las páginas (no la API) y `/sitemap.xml` las enumera.
    - `CONTACT_EMAIL` (aparece en `/sources`) y `NOMINATIM_USER_AGENT` con una URL o correo de contacto, como exige la política de uso de Nominatim.
    - `POSTGRES_PASSWORD` fuerte (solo se aplica al crear el volumen).
-3. Arranca todo:
+   `deploy/init-env.sh --domain <dominio> [--public]` genera ese `.env` con secretos aleatorios.
+3. Arranca todo (`deploy/deploy.sh` hace esto y espera a que la API esté sana):
 
    ```bash
    docker compose --profile production up -d --build
@@ -362,8 +365,8 @@ Copias de seguridad: los focos viven solo en el volumen `pg_data`; `fire_predict
 
 ```bash
 docker compose --profile production run --rm --no-deps backup once
-# Restaurar en una base vacía:
-docker compose exec -T postgres pg_restore -U firewatch -d firewatch --clean --if-exists < backups/firewatch-AAAAMMDDTHHMMSSZ.dump
+# Restaurar (borra la base actual, restaura, migra y vuelve a arrancar todo):
+sh deploy/restore.sh backups/firewatch-AAAAMMDDTHHMMSSZ.dump
 ```
 
 ## Atribución de datos

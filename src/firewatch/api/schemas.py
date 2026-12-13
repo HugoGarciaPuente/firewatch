@@ -167,11 +167,6 @@ class LocalityStats(BaseModel):
     daily: list[DailyCount]
 
 
-class IngestRegion(BaseModel):
-    label: str
-    bbox: str
-
-
 class MapTiles(BaseModel):
     url: str
     labels_url: str | None = Field(None, description="Capa opcional de topónimos")
