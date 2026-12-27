@@ -15,7 +15,7 @@
 # desde el archivo de entorno en compose, por lo que .dockerignore excluye el archivo .env.
 
 # --- Base compartida: SO, Python, usuario sin privilegios (non-root) ----
-FROM python:3.14-slim AS base
+FROM python:3.15-slim AS base
 
 # Versión de la release (la pasa CI al publicar en GHCR). Solo etiqueta la
 # imagen; la versión que muestra la app sale de pyproject.toml.
